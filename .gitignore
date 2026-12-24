@@ -1,0 +1,7 @@
+/build/
+/.mygo/
+/bin/
+/testdata/b6-snapshots/
+mygo_windows_*.syso
+/mygo-update.key
+/mygo-update.pub

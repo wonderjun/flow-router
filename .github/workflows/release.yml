@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check tag matches version
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version mygo.json)"
+      - name: Run checks
+        run: make ci
+
+  draft:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+
+  build:
+    needs: draft
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - { name: windows, os: ubuntu-latest, platform: "windows/amd64" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Map macOS signing secrets to environment
+        if: runner.os == 'macOS'
+        env:
+          SECRET_MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          SECRET_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SECRET_APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          echo "MACOS_CERTIFICATE=$SECRET_MACOS_CERTIFICATE" >> "$GITHUB_ENV"
+          echo "MACOS_CERTIFICATE_PASSWORD=$SECRET_MACOS_CERTIFICATE_PASSWORD" >> "$GITHUB_ENV"
+          echo "APPLE_ID=$SECRET_APPLE_ID" >> "$GITHUB_ENV"
+          echo "APPLE_TEAM_ID=$SECRET_APPLE_TEAM_ID" >> "$GITHUB_ENV"
+          echo "APPLE_APP_PASSWORD=$SECRET_APPLE_APP_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Import the certificate and the notary credentials
+        if: runner.os == 'macOS' && env.MACOS_CERTIFICATE != ''
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -base64 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain
+          xcrun notarytool store-credentials notary --keychain "$keychain" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          echo "NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      # mygo.json 是静态文件，无法引用环境变量；MyGo 只有在 macos.notarize.keychain
+      # 非空时才给 notarytool 传 --keychain，否则它只查登录 keychain，找不到上面
+      # 存进临时 keychain 的凭据。因此把临时 keychain 路径注入配置。
+      - name: Point notarization at the temporary keychain
+        if: runner.os == 'macOS' && env.MACOS_CERTIFICATE != ''
+        run: |
+          jq --arg keychain "$NOTARY_KEYCHAIN" \
+            '.macos.notarize.keychain = $keychain' \
+            mygo.json > "$RUNNER_TEMP/mygo.json"
+          mv "$RUNNER_TEMP/mygo.json" mygo.json
+
+      - name: Resolve macOS signing identity
+        if: runner.os == 'macOS' && env.MACOS_CERTIFICATE != ''
+        run: |
+          identity="$(security find-identity -v -p codesigning "$NOTARY_KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          if [ -z "$identity" ]; then
+            echo "No Developer ID Application identity found in $NOTARY_KEYCHAIN" >&2
+            exit 1
+          fi
+          echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Install NSIS
+        if: matrix.name == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+
+      - name: Configure Windows signing
+        if: matrix.name == 'windows'
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -n "$WINDOWS_CERTIFICATE" ]; then
+            echo "$WINDOWS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/code-signing.p12"
+            sudo apt-get install -y osslsigncode
+            jq --arg cert "$RUNNER_TEMP/code-signing.p12" \
+              '. + {windows: ((.windows // {}) + {certificate: $cert})}' \
+              mygo.json > "$RUNNER_TEMP/mygo.json"
+            mv "$RUNNER_TEMP/mygo.json" mygo.json
+            echo "MYGO_WINDOWS_CERTIFICATE_PASSWORD=$WINDOWS_CERTIFICATE_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          extra_args=()
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            if [ -n "${MACOS_CERTIFICATE:-}" ]; then
+              extra_args=(-sign "$MACOS_SIGNING_IDENTITY")
+            else
+              extra_args=(-sign - -skip-notarize)
+            fi
+          else
+            extra_args=(-skip-notarize)
+          fi
+          go tool mygo build -platform "${{ matrix.platform }}" -upload "${extra_args[@]}"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 预发布版本必须标记 --prerelease，否则会成为仓库的 latest release，
+          # 而已安装的稳定版客户端读取的正是 latest 的更新清单。
+          args=()
+          case "$GITHUB_REF_NAME" in *-*) args=(--prerelease) ;; esac
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${args[@]}"
+
+  sync-gitee:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Sync release to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/sync-gitee-release.sh
