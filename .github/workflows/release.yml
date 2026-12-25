@@ -15,6 +15,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # MyGo 在 Linux 上使用系统字体；缺少 CJK 字体会让中文文案的度量失真，
+      # 依赖布局的 UI 测试（如「清空授权」按钮）会因此落在可见区域之外。
+      - name: Install CJK fonts for UI tests
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
       - name: Check tag matches version
         run: test "$GITHUB_REF_NAME" = "v$(jq -r .version mygo.json)"
       - name: Run checks

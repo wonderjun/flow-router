@@ -1,10 +1,14 @@
 {
   "name": "Flow Router",
   "identifier": "com.flow.router",
-  "version": "0.2.0",
+  "version": "0.1-rc",
   "out": "build",
-  "ios": { "minimumSystemVersion": "17.0" },
-  "android": { "minSdk": 26 },
+  "ios": {
+    "minimumSystemVersion": "17.0"
+  },
+  "android": {
+    "minSdk": 26
+  },
   "updates": {
     "publicKey": "BFVYqwqK5PD7nSYWUft+Fx9FtysIYbYvdhmTV6Zdae0=",
     "github": "wonderjun/flow-router"
