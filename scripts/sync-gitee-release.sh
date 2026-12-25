@@ -61,7 +61,19 @@ status="$(curl -sS -o "$tmp/.gitee-release.json" -w '%{http_code}' --get \
   "$BASE/repos/$O/$R/releases/tags/$TAG" --data-urlencode "access_token=$TOKEN" || true)"
 status="${status:-000}"
 case "$status" in
-  200) existing_json="$(cat "$tmp/.gitee-release.json")" ;;
+  200)
+    # Gitee 对不存在的 tag 返回 200 + null（而非 404）：只有带 id 的对象才算已存在，
+    # 否则落到下方新建分支。真正的错误对象（无 id 的 object）仍按解析失败报错。
+    body="$(cat "$tmp/.gitee-release.json")"
+    case "$(printf '%s' "$body" | jq -r 'type' 2>/dev/null || true)" in
+      object) existing_json="$body" ;;
+      null) ;;
+      *)
+        echo "错误：Gitee release $TAG 查询响应无法识别（HTTP 200）：$body" >&2
+        exit 1
+        ;;
+    esac
+    ;;
   404) ;;
   *)
     echo "错误：查询 Gitee release $TAG 失败（HTTP $status）" >&2
