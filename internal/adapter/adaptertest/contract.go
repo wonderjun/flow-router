@@ -45,6 +45,7 @@ func RunGatewayContract(t *testing.T, newGateway func(t *testing.T) ports.Gatewa
 	t.Run("API 密钥生命周期", func(t *testing.T) { testAPIKeyLifecycle(t, newGateway(t)) })
 	t.Run("用量分页与半开区间", func(t *testing.T) { testUsagePaging(t, newGateway(t)) })
 	t.Run("模型目录", func(t *testing.T) { testModelsCatalog(t, newGateway(t)) })
+	t.Run("支付订单与状态机", func(t *testing.T) { RunOrdersPaymentContract(t, newGateway(t)) })
 }
 
 // login 用给定凭据登录并返回令牌对；失败直接 Fatal。

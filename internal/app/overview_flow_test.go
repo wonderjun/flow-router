@@ -100,9 +100,6 @@ func TestOverviewRestoreAggregatesEveryPageAcrossDST(t *testing.T) {
 			t.Fatalf("empty day %d was not zero-filled: %+v", index, data.Days[index])
 		}
 	}
-	if len(data.Recent) != 5 {
-		t.Fatalf("recent count = %d, want 5", len(data.Recent))
-	}
 	if data.Credits.TotalCredits != "5" || data.Credits.LifetimeGrantedCredits != "999" {
 		t.Fatalf("credits snapshot = %+v", data.Credits)
 	}
@@ -217,7 +214,7 @@ func TestOverviewLaterPageFailureDoesNotPublishPartialData(t *testing.T) {
 	if h.a.overviewPage.data.Status() != StatusError || h.a.overviewPage.data.HasData() {
 		t.Fatalf("failure state=%v hasData=%v", h.a.overviewPage.data.Status(), h.a.overviewPage.data.HasData())
 	}
-	if data.Balance != "" || data.Credits.Balance != "" || len(data.Days) != 0 || len(data.Recent) != 0 || !data.WindowStart.IsZero() {
+	if data.Balance != "" || data.Credits.Balance != "" || len(data.Days) != 0 || !data.WindowStart.IsZero() {
 		t.Fatalf("后页失败提交了部分数据: %+v", data)
 	}
 }
@@ -242,9 +239,6 @@ func TestOverviewMidnightKeepsTodayBucketAndExcludesCutoff(t *testing.T) {
 	}
 	if len(data.Days) != 14 || data.Days[12].Total != 1 || data.Days[13].Total != 0 {
 		t.Fatalf("midnight buckets = %+v", data.Days)
-	}
-	if len(data.Recent) != 1 || data.Recent[0].RequestID != before.RequestID {
-		t.Fatalf("cutoff record leaked into recent: %+v", data.Recent)
 	}
 }
 

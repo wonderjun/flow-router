@@ -130,7 +130,7 @@ func (g *Gateway) standardResponse(ctx context.Context, spec requestSpec) (*gate
 		}
 	}
 	if resp.status < 200 || resp.status >= 300 {
-		return nil, unavailable("gateway returned a non-success HTTP status")
+		return nil, ports.NewStatusError(resp.status)
 	}
 	return resp, nil
 }

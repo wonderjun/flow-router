@@ -36,6 +36,10 @@ var (
 	infoSVG []byte
 	//go:embed icons/crown.svg
 	crownSVG []byte
+	//go:embed icons/calendar.svg
+	calendarSVG []byte
+	//go:embed icons/boxes.svg
+	boxesSVG []byte
 )
 
 // 图标在包初始化时解析一次（MustParseSVG：内嵌资源损坏属于程序错误）。
@@ -64,4 +68,8 @@ var (
 	Info = ui.MustParseSVG(infoSVG)
 	// Crown 会员档位图标。
 	Crown = ui.MustParseSVG(crownSVG)
+	// Calendar 日期范围图标。
+	Calendar = ui.MustParseSVG(calendarSVG)
+	// Boxes 模型页图标。
+	Boxes = ui.MustParseSVG(boxesSVG)
 )

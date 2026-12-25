@@ -13,29 +13,25 @@ import (
 )
 
 // Build 构建消耗账单页。筛选控件始终可见，结果区区分加载、失败与空态。
-func Build(c *ui.Context, model Model, state *State, actions Actions, loc *time.Location) {
+func Build(c *ui.Context, model Model, state *State, actions Actions, now time.Time, loc *time.Location) {
 	ui.Scroll(c.Key("billing-scroll")).Fill().MinWidth(0).TrackScroll(&state.Scroll).Children(func() {
 		ui.Column(c).FillWidth().MinWidth(0).Gap(16).Children(func() {
 			kit.PageHeader(c, "消耗账单", "", nil)
-			buildFilters(c, model, state, actions)
-			if state.ValidationError != "" {
-				kit.Alert(c, kit.ToneWarning, state.ValidationError, nil)
-			}
+			buildFilters(c, model, state, actions, now)
+			kit.ConsumeToast(c, "billing-toast", &state.Toast)
 			buildResults(c, model, state, actions, loc)
 		})
 	})
 }
 
-func buildFilters(c *ui.Context, model Model, state *State, actions Actions) {
+func buildFilters(c *ui.Context, model Model, state *State, actions Actions, now time.Time) {
 	kit.Card(c, func() {
 		kit.SectionTitle(c, "查询条件")
 		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.End).Children(func() {
-			ui.Field(c, "起始日", func() {
-				ui.DateInput(c, &state.Start).Disabled(model.Loading)
-			}).Width(154)
-			ui.Field(c, "结束日（含当天）", func() {
-				ui.DateInput(c, &state.End).Disabled(model.Loading)
-			}).Width(174)
+			ui.Field(c, "日期范围", func() {
+				kit.DateRangeInput(c, &state.Start, &state.End, &state.RangeOpen, &state.BrowseStart, &state.BrowseEnd, now).
+					Disabled(model.Loading)
+			}).Width(252)
 			ui.Field(c, "服务类型", func() {
 				ui.Select(c, &state.Service, []string{ServiceAll, LLMLabel, SearchLabel, FetchLabel, ImageLabel}).Disabled(model.Loading)
 			}).Width(150)
@@ -96,9 +92,11 @@ func buildTable(c *ui.Context, model Model, state *State, actions Actions, loc *
 		} else {
 			state.Rows.Key = func(i int) any { return rows[i].RequestID }
 			state.Rows.Label = func(i int) string { return rows[i].RequestID }
+			// 表格高度随窗口按比例增长并夹在上下限之间；Shrink(0) 防止小窗口中
+			// 被外层纵向收缩压到不可用高度，不足部分由页面滚动承担。
 			ui.Table(c, &state.Rows, tableColumns(), len(rows), func(row, col int) {
 				tableCell(c, rows[row], col, loc)
-			}).Label("消耗账单用量记录").FillWidth().Height(kit.DataAreaHeight(c, 200, 520, 0.45)).ItemKey(state.Rows.Key)
+			}).Label("消耗账单用量记录").FillWidth().Height(kit.DataAreaHeight(c, 200, 520, 0.45)).Shrink(0).ItemKey(state.Rows.Key)
 		}
 		// 空结果不渲染分页条：没有可翻页的数据时整条隐藏。
 		page := model.Data.Page
@@ -116,8 +114,13 @@ func tableColumns() []ui.TableColumn {
 	return []ui.TableColumn{
 		{ID: "time", Title: "请求时间", Width: 108, Fixed: true},
 		{ID: "service", Title: "服务 / 模型", Width: 180},
+		{ID: "group", Title: "分组", Width: 110},
 		{ID: "source", Title: "来源", Width: 72, Fixed: true},
-		{ID: "tokens", Title: "词元", Width: 92, Align: ui.End},
+		{ID: "input", Title: "输入 Token", Width: 84, Align: ui.End},
+		{ID: "output", Title: "输出 Token", Width: 84, Align: ui.End},
+		{ID: "cacheRead", Title: "缓存读", Width: 84, Align: ui.End},
+		{ID: "cacheWrite", Title: "缓存写", Width: 84, Align: ui.End},
+		{ID: "latency", Title: "延迟", Width: 88, Align: ui.End},
 		{ID: "usage", Title: "用量积分", Width: 94, Align: ui.End},
 		{ID: "billed", Title: "实扣积分", Width: 94, Align: ui.End, Fixed: true},
 		{ID: "status", Title: "状态", Width: 72, Fixed: true},
@@ -135,14 +138,32 @@ func tableCell(c *ui.Context, r domainbilling.UsageRecord, col int, loc *time.Lo
 			ui.Text(c, domainbilling.ServiceTypeLabel(r.ServiceType)).SingleLine().FontSize(12).TextColor(t.TextMuted)
 		})
 	case 2:
-		ui.Text(c, domainbilling.SourceLabel(r.Source)).SingleLine()
+		group := r.PlatformGroupName
+		if strings.TrimSpace(group) == "" {
+			group = "—"
+		}
+		ui.Text(c, group).SingleLine()
 	case 3:
-		ui.Text(c, fmt.Sprintf("%d", r.InputTokens+r.OutputTokens+r.CacheReadTokens+r.CacheWriteTokens)).SingleLine()
+		ui.Text(c, domainbilling.SourceLabel(r.Source)).SingleLine()
 	case 4:
-		ui.Text(c, displayCredits(r.CreditsTotal)).SingleLine()
+		ui.Text(c, domainbilling.FormatCount(r.InputTokens)).SingleLine()
 	case 5:
-		ui.Text(c, displayCredits(r.BilledCredits)).SingleLine().Bold()
+		ui.Text(c, domainbilling.FormatCount(r.OutputTokens)).SingleLine()
 	case 6:
+		ui.Text(c, domainbilling.FormatCount(r.CacheReadTokens)).SingleLine()
+	case 7:
+		ui.Text(c, domainbilling.FormatCount(r.CacheWriteTokens)).SingleLine()
+	case 8:
+		latency := domainbilling.FormatCount(r.LatencyMs) + " ms"
+		if r.Stream {
+			latency += " · 流式"
+		}
+		ui.Text(c, latency).SingleLine()
+	case 9:
+		ui.Text(c, displayCredits(r.CreditsTotal)).SingleLine()
+	case 10:
+		ui.Text(c, displayCredits(r.BilledCredits)).SingleLine().Bold()
+	case 11:
 		label, tone := "成功", kit.ToneSuccess
 		if r.Status == domainbilling.UsageStatusFailed {
 			label, tone = "失败", kit.ToneDanger
@@ -170,18 +191,26 @@ func displayCredits(raw string) string {
 	return raw
 }
 
+// buildStats 四张统计卡：口径说明全部收进信息图标的 Tooltip，卡片下方
+// 另起一行范围说明（完整统计口径与读取条数、上限披露）。
 func buildStats(c *ui.Context, data Data) {
 	summary := data.Summary
 	ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-		kit.StatCard(c, statsTotalLabel(data), fmt.Sprintf("%d 条", data.Page.Total), data.Scope, kit.ToneNormal)
-		kit.StatCard(c, "请求次数", fmt.Sprintf("%d", summary.RequestCount), "失败 "+fmt.Sprintf("%d", summary.FailedCount)+" 条", kit.ToneInfo)
-		kit.StatCard(c, "实扣积分", domainbilling.FormatCredits(summary.TotalBilledCredits), "词元 "+fmt.Sprintf("%d", summary.TotalTokens), kit.ToneSuccess)
+		kit.StatCardTip(c, "总请求数", domainbilling.FormatCount(int64(summary.RequestCount)),
+			fmt.Sprintf("日期范围内的全部请求；失败 %s 条", domainbilling.FormatCount(int64(summary.FailedCount))), kit.ToneInfo)
+		kit.StatCardTip(c, "总 Token", domainbilling.FormatCount(summary.TotalTokens),
+			fmt.Sprintf("输入 %s · 输出 %s · 缓存读 %s · 缓存写 %s",
+				domainbilling.FormatCount(summary.TotalInputTokens), domainbilling.FormatCount(summary.TotalOutputTokens),
+				domainbilling.FormatCount(summary.TotalCacheReadTokens), domainbilling.FormatCount(summary.TotalCacheWriteTokens)), kit.ToneNormal)
+		kit.StatCardTip(c, "消耗积分", domainbilling.FormatCredits(summary.TotalBilledCredits),
+			"按实扣积分合计；用量积分合计 "+domainbilling.FormatCredits(summary.TotalCredits), kit.ToneSuccess)
+		hitRate := "—"
+		if rate, ok := summary.CacheHitRate(); ok {
+			hitRate = fmt.Sprintf("%.1f%%", rate*100)
+		}
+		kit.StatCardTip(c, "缓存命中率", hitRate, "缓存读 Token ÷ 全部输入 Token（普通输入 + 缓存读 + 缓存写），即 OpenAI 官方的缓存命中率口径；每段对话的首次请求必然未命中，所以该值通常明显低于 100%", kit.ToneNormal)
 	})
-}
-
-func statsTotalLabel(data Data) string {
-	if data.ClientFiltered {
-		return "完整筛选记录"
+	if data.Scope != "" {
+		kit.Note(c, data.Scope)
 	}
-	return "范围记录（服务端）"
 }

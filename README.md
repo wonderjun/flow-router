@@ -1,8 +1,8 @@
 # flow-router
 
-LLM 中转网关的桌面用户控制台：总览 / 消耗账单 / API Key 管理 / Agent 同步 / 系统管理（个人信息、订阅管理、关于与更新），另有登录注册。默认接入真实 HTTP 网关，也可显式切换到隔离 demo。
+LLM 中转网关的桌面用户控制台：总览 / 消耗账单 / 模型 / API Key 管理 / Agent 同步 / 系统管理（个人信息、订阅管理、关于与更新），另有登录注册。默认接入真实 HTTP 网关，也可显式切换到隔离 demo。
 
-技术栈为 **MyGo v0.10.0 原生 UI**（`github.com/egoist/mygo/ui`），`go.mod` 要求 **Go 1.27.4**。纯 Go、GPU 绘制，无 webview、无 Bun/Node；普通测试与构建禁用 cgo，`make race` 除外。本项目独立于 `flow-desktop`（Electron）与 `flow-core`。
+技术栈为 **MyGo v0.11.1 原生 UI**（`github.com/egoist/mygo/ui`），`go.mod` 要求 **Go 1.27.4**。纯 Go、GPU 绘制，无 webview、无 Bun/Node；普通测试与构建禁用 cgo，`make race` 除外。本项目独立于 `flow-desktop`（Electron）与 `flow-core`。
 
 ## 运行：真实网关与 demo
 
@@ -38,22 +38,23 @@ make build     # 打包；默认使用 live 真实网关
 
 演示网关接受任意合法邮箱与任意 6 位验证码，不发送真实邮件；注册成功赠 5 体验积分（30 天），随后返回登录页并预填用户名，**不自动登录**。新账号没有预置 API Key 或用量记录。真实模式的注册、验证码与权益以网关响应为准。
 
-**数据边界**：demo 的账号、会话、订阅、密钥和用量均为进程内数据，重启后恢复种子状态；live 会话由 MyGo Secrets 持久保存。live 的 Agent 同步直接写三家 Agent 的全局配置；demo 的 Agent 同步写入 `<用户数据目录>/agent-home/` 隔离 home，不触碰真实 `$HOME`。已提交的 Agent 配置文件都是本地持久配置。支付尚未集成。
+**数据边界**：demo 的账号、会话、订阅、密钥、用量和订单均为进程内数据，重启后恢复种子状态；live 会话由 MyGo Secrets 持久保存。live 的 Agent 同步直接写 8 家 Agent 的全局配置，开关状态记录在 `~/.flow-router/agent-sync.json`；demo 的 Agent 同步写入 `<用户数据目录>/agent-home/` 隔离 home，不触碰真实 `$HOME`。已提交的 Agent 配置文件都是本地持久配置。支付流程为创建订单 → 收银台链接/二维码 → 轮询到账；demo 由 fake 模拟（订单查询第二次起返回已支付并幂等结算：订阅/积分真实落入账户，余额与权益随之变化；链接为 `pay.example.test` 测试域名）。
 
-## 五个模块
+## 六个模块
 
-- **总览**：余额、周期积分、用量趋势与最近记录；逐日趋势由客户端按用量明细分页聚合。
-- **消耗账单**：时间筛选、分页用量与积分明细。
+- **总览**：余额、周期积分、用量趋势（悬浮显示当日实扣积分）与有效积分批次；逐日趋势由客户端按用量明细分页聚合。
+- **消耗账单**：日期范围（近 7/14/30 天快捷项 + 双月日历）与服务/来源筛选；KPI 按整个日期范围统计（总请求数、总 Token、消耗积分、缓存命中率），分页明细含分组、输入/输出/缓存 Token、延迟与实扣积分。
+- **模型**：模型卡片（厂商图标、能力、上下文/输出上限、协议）与每个分组的积分/M 消耗（固定或按上下文分档，最低消耗分组标记）；支持搜索与分组筛选。
 - **API Key 管理**：列表、创建、编辑、吊销、删除；明文只在创建时展示一次。
-- **Agent 同步**：选择本机保险库有明文（创建时自动保存，或事后补录）的有效 API Key、一个或多个目标 Agent（jushu/workbuddy/codex/kimi-code/opencode/minimax-code/qoder/zcode 多选）与模型，一次生成逐目标差异预览、一次确认后按顺序写入各自全局配置并分别展示结果。
-- **系统管理**：个人信息、修改密码、订阅与积分目录、关于与更新（版本、更新源切换、自动检查开关）；支付按钮只提示尚未开放，不创建订单或改变订阅。
+- **Agent 同步**：选择本机保险库有明文（创建时自动保存，或事后补录）的有效 API Key 与模型后，8 个 Agent（jushu/workbuddy/codex/kimi-code/opencode/minimax-code/qoder/zcode）每行一个开关：打开即把所选模型写入该 Agent 的全局配置并登记连接记录，关闭即移除本应用托管项；冲突、错误与写入结果都随行内联展示。
+- **系统管理**：个人信息、修改密码、订阅与积分目录、关于与更新（版本、更新源切换、自动检查开关）；订阅页支持真实支付：创建订单后展示收银台链接与二维码，可复制/在浏览器打开并轮询到账，加油包增购按 pack_purchase 权益、余额充值对登录用户开放。
 
 ## Agent 同步：全局配置与明文来源
 
-1. 选择当前有效、未过期且未吊销的 API Key。明文只从本机 `KeyVault`（`Get(keyID)`）读取：本应用创建时自动保存明文；本机保险库无记录的 Key 会提示「该密钥明文不在本机，无法同步到 Agent」并禁止预览/写入，可在本页补录明文；网关不再回传明文。
-2. 通过复选框多选目标 Agent：`jushu`、`workbuddy`、`codex`、`kimi-code`、`opencode`、`minimax-code`、`qoder`、`zcode` 可同时勾选（顺序即写入顺序）（首次进入默认只勾选 `jushu`；不再有用户/项目作用域或目录选择）。每个选中 Agent 独立 Inspect 路径与存在状态，单个检查失败不影响其他目标；可以全部取消勾选，此时提示「请选择至少一个目标 Agent。」并禁用预览与写入。
-3. 勾选授权范围内支持 OpenAI Chat Completions 的模型后点「生成预览」，一次为每个选中 Agent 分别生成只读预览（路径、新增、更新、删除托管项与各自冲突项，以及将写入文件的原文 `Files`），核对差异。预览附带将写入文件的原文（与写入内容逐字节一致，含 apiKey 明文），仅在本机预览弹窗中按 Agent / 文件展示（生成预览后自动弹出，各目标块「查看配置」可再次打开），明文不得进入 State、history、notice、opErr 与日志。某个 Agent 预览失败只在该 Agent 块显示错误，其他 Agent 仍可写入。每个目标的冲突项须单独勾选该 Agent 的「允许覆盖」（`allowOverwrite`）才会替换；勾选了 `codex` 且模型多于 1 个时提示其余模型可在 codex 内用 `/model` 切换。
-4. 点「确认写入…」打开确认弹窗，逐个列出本次将写入的 Agent 差异与因「存在未托管冲突项且未勾选覆盖」而跳过的 Agent。确认后在同一次后台 IO 内按 `jushu → workbuddy → codex → kimi-code → opencode → minimax-code → qoder → zcode` 顺序逐个 `Apply`：某个失败不回滚已成功的目标、不自动重试，其余目标继续。结果在各 Agent 块内分别显示已写入（含备份路径）/失败/跳过；本会话历史中每个成功写入的 Agent 各记一条（上限 20 条）；全部成功提示「同步完成。」，有失败或跳过提示「部分 Agent 未写入，详见各 Agent 结果。」。适配器在提交前再次重读并校验 revision；选择、明文、目标配置或所有权状态变化时拒绝过时预览，不自动重试。
+1. 选择当前有效、未过期且未吊销的 API Key。明文只从本机 `KeyVault`（`Get(keyID)`）读取：本应用创建时自动保存明文；本机保险库无记录的 Key 会提示「该密钥明文不在本机，无法同步到 Agent」并使行开关在行内报错，可在本页补录明文；网关不再回传明文。
+2. 勾选授权范围内支持 OpenAI Chat Completions 的模型（打开开关至少需要 1 个）；`codex` 只写入首个选中模型作为默认模型，多选时界面提示其余模型可在 codex 内用 `/model` 切换。
+3. 8 个 Agent（`jushu`/`workbuddy`/`codex`/`kimi-code`/`opencode`/`minimax-code`/`qoder`/`zcode`）每行一个开关，开关态由 `~/.flow-router/agent-sync.json` 的连接记录派生（该文件逐条严格校验，损坏时拒绝读写、不覆盖原文件并提示原因）；进入页面时一次后台 IO 覆盖全部目标的 Inspect（路径与存在状态，单个检查失败不影响其他目标）并同时读取连接记录。**打开**开关即一次后台流水线：读明文 → 生成差异预览（只在后台闭包内消费，无预览弹窗）→ 原子写入该 Agent 全局配置 → 登记连接记录；**关闭**开关只需要登录态——不校验密钥、模型或明文、不读保险库，以 `Models=nil` 空明文执行且只产生删除，仅移除仍属本应用托管的条目并删除连接记录，非托管条目一律保留。没有预览弹窗、确认弹窗与会话历史；行内副标题显示「已接入 · N 个模型 · 路径」或「未接入（检测到已有配置 …）」。
+4. 冲突与错误全部行内化：存在未托管冲突项时不写入、行内列出冲突项 ID，勾选该行的「允许覆盖未托管配置项」后重新打开即可替换；plan/apply 失败显示「写入失败，未自动重试：…」，连接记录持久化失败单独提示，不重试。任一写入/检查/明文补录进行中其余开关禁用；已提交的写入不因离开页面而取消。适配器在提交前再次重读并校验 revision；明文、目标配置或所有权状态变化时拒绝过时 revision，不自动重试。
 
 目标路径与写入格式：
 
@@ -70,7 +71,7 @@ make build     # 打包；默认使用 live 真实网关
 
 - **冲突规则**：所有托管条目以本机 `state.json` 记录的内容哈希判定归属，哈希不同即视为用户所有（即使出现在旧所有权状态里）。jushu 的冲突仅为未托管且发生变化的 `flow` provider（`"flow"`，`defaultModel` 不参与冲突判定）；workbuddy 的冲突为未托管的选中模型 ID；codex 的冲突为被替换的非托管根 `model`/`model_provider` 行、未托管的既有 `[model_providers.flow]` 表（`"model_providers.flow"`）和已有不同非空且非本应用托管的 `OPENAI_API_KEY`（`"OPENAI_API_KEY"`）。codex 已等于目标值的行、已由本应用托管且仅换了所选 Key 的 `OPENAI_API_KEY` 不算冲突。kimi-code/opencode/minimax-code/qoder/zcode 的冲突为未托管且内容需变的 `flow` 供应商单元（`"flow"`）与同 ID 的未托管模型单元（`"flow/<id>"`）。
 - **所有权状态与备份**：`state.json` 存在 `<应用数据目录>/agentcfg/<agent>/state.json`（按 agent 隔离），只保存 SHA-256 哈希和 pending 过渡哈希，**绝不保存明文**。旧配置文件存在且发生实际写入时先写同目录 `<文件名>.bak`（如 `models.json.bak`、`config.toml.bak`、`auth.json.bak`）再原子替换；文件权限 `0600`、新建/收紧目录权限 `0700`。
-- **明文边界**：渲染路径不读 `KeyVault`——app 在进入页面、切换 Key、显式刷新和数据 reconcile 后由后台 best-effort 探测可用性并经 dispatcher 回主线程写 `secretAvail` 布尔缓存（未知显示「正在校验本机密文…」，不可用显示缺失提示并禁止预览，且该缺失/补录优先级高于无 Agent 提示），两层校验投影与各目标 `targets[*].request` 的 `APIKey` 恒为空。明文只在 `Plan`/`Apply` 的一次后台动作闭包内由 `readAgentSyncSecret` 从 `KeyVault.Get` 读取一次，再分别注入各选中目标的请求副本交给适配器，落盘只写各目标配置及旧配置 `.bak` 备份；预览返回的 `Files[].Content` 在内存中携带将写入原文供本机弹窗复核。用户补录的明文经 `saveAgentSyncSecret` 在后台 `KeyVault.Put` 写入保险库，同样不进入主线程状态。适配器不接网关、不回读或推导明文，也不把明文写入日志、`state.json`、revision（只含哈希）、预览摘要字段或 app 的 `notice`/`opErr`/`history`；`Files[].Content` 只允许出现在该字段与本机预览弹窗渲染文本中，会话历史只记录 `Agent` 类型、KeyID、路径与计数摘要。
+- **明文边界**：渲染路径不读 `KeyVault`——app 在进入页面、切换 Key、显式刷新和数据 reconcile 后由后台 best-effort 探测可用性并经 dispatcher 回主线程写 `secretAvail` 布尔缓存（未知显示「正在校验本机密文…」，不可用显示缺失提示且未接入行提示「密钥明文不在本机」），主线程不构造任何携带明文的请求。明文只在开关写入的一次后台动作闭包内由 `readAgentSyncSecret` 从 `KeyVault.Get` 读取一次，注入请求后依次 `Plan`/`Apply` 交给适配器，落盘只写各目标配置及旧配置 `.bak` 备份；`Plan` 返回的 `Files[].Content` 原文只在同一后台闭包内存在，绝不写回主线程。用户补录的明文经 `saveAgentSyncSecret` 在后台 `KeyVault.Put` 写入保险库，同样不进入主线程状态。适配器不接网关、不回读或推导明文，也不把明文写入日志、`state.json`、revision（只含哈希）、连接记录文件 `agent-sync.json`、行内错误或 app 的 `notice`/`opErr`。
 - **demo 隔离**：demo 的 home 固定为 `<用户数据目录>/agent-home/`，URL 使用 fake 网关 origin `https://flow-router-demo.invalid`，状态仍在 `<用户数据目录>/agentcfg/<agent>/state.json`；demo **绝不读写真实 `$HOME`**。live 的 home 为 `os.UserHomeDir()`，origin 为规范化后的网关根 origin。
 - **IO 安全**：适配器以 `os.Root` 限定在注入的 home 与 state 目录内，逐段拒绝 symlink/非普通文件；Inspect/Plan 只读且不创建目录，Apply 在第二次重读校验 revision 后才创建目录、备份并写入。不声称跨进程/多文件事务原子性，崩溃中断由 pending 哈希状态保守恢复所有权。
 
@@ -123,6 +124,7 @@ internal/archtest        import 与体量门禁（随 go test 执行）
   - 预发布不同步 Gitee（`sync-gitee-release.sh` 对含 `-` 的 tag 直接跳过），且 `updatefeed` 两条源当前均只提供正式版清单（GitHub `latest` 与非 prerelease 的 Gitee release）；预发布 release 也不会成为 GitHub latest。
   - Gitee 需先经 Gitee API 解析稳定版 tag（结果缓存 6h）再拉 manifest，解析或拉取失败回退 GitHub；资产从 Gitee 下载失败回退 manifest 中的原地址。
   - 本地 `make build` 固定带 `-skip-notarize` 且不带 `-upload`：未注入 `MYGO_UPDATER_PRIVATE_KEY` 时 `mygo build` 只告警并跳过签名更新产物，安装包照常生成。开发构建（`IsDev`）或未配置更新公钥/安装目录不可写时 `mygo.Updater.Enabled()` 为 false，关于页提示「当前构建不支持自动更新」并禁用操作。
+  - 本地以 Apple Development 身份签名时 MyGo 带 `--timestamp`，`codesign` 需向 Apple 时间戳服务器（`timestamp.apple.com`）取回时间戳；本机网络到它间歇性超时会让签名以 `A timestamp was expected but was not found` 失败，因此 `make build` 把 `scripts/codesign-retry/codesign` 前置到 `PATH`，只对这类失败重试最多 3 次。CI 直接调用 `mygo build`，不经过这层重试。
 
 ## 开发与检查命令
 

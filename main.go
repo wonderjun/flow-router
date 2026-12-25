@@ -105,7 +105,11 @@ func main() {
 	desktop := system.New()
 	deps.Version = mygo.App.Version()
 	deps.System = desktop
-	deps.AgentTarget = newAgentTarget(config, desktop.UserDataDir, os.UserHomeDir)
+	agentTarget := newAgentTarget(config, desktop.UserDataDir, os.UserHomeDir)
+	deps.AgentTarget = agentTarget
+	// 开关状态持久化与配置写入共用同一适配器对象（live ~/.flow-router/agent-sync.json；
+	// demo 落在隔离 agent-home 内，天然隔离）。
+	deps.AgentConnections = agentTarget
 
 	// 更新：GitHub 为签名清单的发布源，Gitee 为国内镜像；签名校验由 MyGo 完成。
 	src, err := updatefeed.NewSource(updatefeed.Options{

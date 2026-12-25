@@ -42,9 +42,21 @@ type Error struct {
 	TraceID string
 	// Kind 错误分类。
 	Kind ErrorKind
+	// Reason 仅 KindUnavailable 使用，区分不可达的具体原因（见 UnavailableReason*）。
+	Reason string
+	// HTTPStatus 仅 UnavailableReasonStatus 使用：网关返回的非 2xx 状态码。
+	HTTPStatus int
 	// Err 底层原因（如网络错误），仅用于错误链诊断，不参与分类。
 	Err error
 }
+
+// Unavailable 的具体原因：网络传输失败、网关返回非 2xx、网关响应无法按契约
+// 解码。三者对用户都表示「本次没拿到数据」，但提示文案不同。
+const (
+	UnavailableReasonNetwork  = "network"
+	UnavailableReasonStatus   = "status"
+	UnavailableReasonProtocol = "protocol"
+)
 
 // Error 实现 error 接口，输出人类可读的组合信息。
 func (e *Error) Error() string {
@@ -115,10 +127,51 @@ func NewUnauthenticatedError(code int, message, traceID string) *Error {
 	return &Error{Code: code, Message: message, TraceID: traceID, Kind: KindUnauthenticated}
 }
 
-// NewUnavailableError 构造网关不可达错误；Message 使用面向用户的兜底文案，
-// cause 作为底层原因保留在错误链上。
+// NewUnavailableError 构造网络传输失败（连接、超时、读写错误）；Message 使用
+// 面向用户的兜底文案，cause 作为底层原因保留在错误链上。
 func NewUnavailableError(cause error) *Error {
-	return &Error{Message: "网络连接失败，请检查网络后重试", Kind: KindUnavailable, Err: cause}
+	return &Error{Message: "网络连接失败，请检查网络后重试", Kind: KindUnavailable, Reason: UnavailableReasonNetwork, Err: cause}
+}
+
+// NewStatusError 构造「网关返回非 2xx」错误：文案带上状态码，便于用户区分
+// 网关故障与本地网络问题。
+func NewStatusError(status int) *Error {
+	return &Error{
+		Message:    fmt.Sprintf("网关返回 HTTP %d，请稍后重试", status),
+		Kind:       KindUnavailable,
+		Reason:     UnavailableReasonStatus,
+		HTTPStatus: status,
+	}
+}
+
+// NewProtocolError 构造「网关响应无法按契约解码」错误：reason 是适配器给出的
+// 英文技术原因（如 gateway returned malformed response data），只用于诊断
+// 展示，不作为主文案。
+func NewProtocolError(reason string) *Error {
+	return &Error{
+		Message: "网关响应异常，请稍后重试",
+		Kind:    KindUnavailable,
+		Reason:  UnavailableReasonProtocol,
+		Err:     errors.New(reason),
+	}
+}
+
+// ErrorDetail 返回可供用户反馈的技术细节：非 2xx 带 status，协议错误带适配器
+// 原因，网络错误返回空串（主文案已足够）。
+func ErrorDetail(err error) string {
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindUnavailable {
+		return ""
+	}
+	switch e.Reason {
+	case UnavailableReasonStatus:
+		return fmt.Sprintf("HTTP %d", e.HTTPStatus)
+	case UnavailableReasonProtocol:
+		if e.Err != nil {
+			return e.Err.Error()
+		}
+	}
+	return ""
 }
 
 // ErrorMessage 返回适合直接展示的中文文案；nil 返回空串。

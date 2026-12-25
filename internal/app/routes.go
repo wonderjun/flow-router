@@ -7,6 +7,8 @@ const (
 	RouteOverview = "/overview"
 	// RouteBilling 消耗账单。
 	RouteBilling = "/billing"
+	// RouteModels 模型页。
+	RouteModels = "/models"
 	// RouteAPIKeys API Key 管理。
 	RouteAPIKeys = "/api-keys"
 	// RouteAgentSync Agent 同步。

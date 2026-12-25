@@ -53,12 +53,12 @@ func TestB5Snapshots(t *testing.T) {
 				for i := 0; i < 6; i++ {
 					h.tt.Scroll(850, 480, 0, 420)
 					h.tt.Frame()
-					button, ok := h.tt.AccessByRole(ui.RoleButton, "增购 加油包 1000")
+					button, ok := h.tt.AccessByRole(ui.RoleButton, "增购")
 					if ok && button.Bounds.Y >= 0 && button.Bounds.Y+button.Bounds.H <= float32(size.height) {
 						break
 					}
 				}
-				button, ok := h.tt.AccessByRole(ui.RoleButton, "增购 加油包 1000")
+				button, ok := h.tt.AccessByRole(ui.RoleButton, "增购")
 				if !ok || button.Bounds.Y < 0 || button.Bounds.Y+button.Bounds.H > float32(size.height) || h.a.subscriptionPage.view.Scroll.Y <= 0 {
 					t.Fatalf("minimum subscription cannot scroll to last CTA: button=%+v scroll=%+v", button, h.a.subscriptionPage.view.Scroll)
 				}

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// UsageSummary 用量记录列表的展示级汇总（总览页）。
+// UsageSummary 用量记录列表的展示级汇总（总览页与消耗账单页共用）。
 // 求和按 float64 进行（展示口径），不引入 decimal 库；需要更高精度的
 // 对账场景应以网关汇总接口为准。
 type UsageSummary struct {
@@ -15,8 +15,18 @@ type UsageSummary struct {
 	FailedCount int
 	// TotalBilledCredits 实扣积分合计（BilledCredits 逐条解析，非法按 0）。
 	TotalBilledCredits float64
+	// TotalCredits 用量积分合计（CreditsTotal 逐条解析，非法按 0）。
+	TotalCredits float64
 	// TotalTokens token 合计（输入 + 输出 + 缓存读 + 缓存写）。
 	TotalTokens int64
+	// TotalInputTokens 输入 token 合计。
+	TotalInputTokens int64
+	// TotalOutputTokens 输出 token 合计。
+	TotalOutputTokens int64
+	// TotalCacheReadTokens 缓存读 token 合计。
+	TotalCacheReadTokens int64
+	// TotalCacheWriteTokens 缓存写 token 合计。
+	TotalCacheWriteTokens int64
 }
 
 // SummarizeUsage 汇总一批用量记录。
@@ -30,9 +40,26 @@ func SummarizeUsage(records []UsageRecord) UsageSummary {
 		if v, err := strconv.ParseFloat(r.BilledCredits, 64); err == nil {
 			s.TotalBilledCredits += v
 		}
+		if v, err := strconv.ParseFloat(r.CreditsTotal, 64); err == nil {
+			s.TotalCredits += v
+		}
+		s.TotalInputTokens += r.InputTokens
+		s.TotalOutputTokens += r.OutputTokens
+		s.TotalCacheReadTokens += r.CacheReadTokens
+		s.TotalCacheWriteTokens += r.CacheWriteTokens
 		s.TotalTokens += r.InputTokens + r.OutputTokens + r.CacheReadTokens + r.CacheWriteTokens
 	}
 	return s
+}
+
+// CacheHitRate 缓存命中率：缓存读 Token ÷（输入 + 缓存读 + 缓存写）。
+// 分母为 0 时没有可计算口径，返回 (0, false)。
+func (s UsageSummary) CacheHitRate() (float64, bool) {
+	denominator := s.TotalInputTokens + s.TotalCacheReadTokens + s.TotalCacheWriteTokens
+	if denominator == 0 {
+		return 0, false
+	}
+	return float64(s.TotalCacheReadTokens) / float64(denominator), true
 }
 
 // DayCredits 单日实扣积分合计。

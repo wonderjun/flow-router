@@ -79,9 +79,9 @@ func TestB3MinimumWindowsScrollToPrimaryContent(t *testing.T) {
 	if !ok {
 		t.Fatal("minimum window lost main content region")
 	}
-	recent, ok := h.tt.Find("最近请求")
-	if !ok || recent.Y < main.Bounds.Y || recent.Y+recent.H > float32(640) {
-		t.Fatalf("overview did not scroll to recent requests: rect=%+v main=%+v", recent, main.Bounds)
+	grants, ok := h.tt.Find("有效积分批次 / 赠送来源")
+	if !ok || grants.Y < main.Bounds.Y || grants.Y+grants.H > float32(640) {
+		t.Fatalf("overview did not scroll to grant batches: rect=%+v main=%+v", grants, main.Bounds)
 	}
 	h.a.navigate(RouteBilling)
 	h.runAll()

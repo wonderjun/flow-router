@@ -67,9 +67,7 @@ func buildBody(c *ui.Context, st *State, act Actions, demo bool) {
 	invalid := !errs.OK()
 
 	ui.Column(c).Gap(12).Padding(12, 24, 24).Children(func() {
-		if st.Notice != "" {
-			kit.Alert(c, kit.ToneInfo, st.Notice, nil)
-		}
+		kit.ConsumeToast(c, "auth-toast", &st.Toast)
 		if st.ServerError != "" {
 			kit.Alert(c, kit.ToneDanger, st.ServerError, nil)
 		}

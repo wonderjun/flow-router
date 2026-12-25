@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -131,7 +131,9 @@ func TestScrollPositionsTrackedOnOverviewAndBilling(t *testing.T) {
 
 	h.a.navigate(RouteBilling)
 	h.runAll()
-	h.tt.Scroll(850, 480, 0, 420)
+	// 滚轮坐标取查询卡区域：落在嵌套表格上会被表格自身的滚动吞掉，
+	// 跟踪不到页面级 TrackScroll。
+	h.tt.Scroll(850, 150, 0, 420)
 	h.tt.Frame()
 	if h.a.billingPage.view.Scroll.Y <= 0 {
 		t.Fatalf("账单滚动未被跟踪: %+v", h.a.billingPage.view.Scroll)
@@ -153,6 +155,9 @@ func TestShellBadgeKeepsIntrinsicWidth(t *testing.T) {
 	}
 }
 
+// TestAgentCheckboxesShowGlobalMultiOptions 验收：每个 Agent 一行一个开关，
+// 初始均未接入；点击开关直接走写入流水线登记/移除连接记录，行内选中态跟随
+// 连接记录而不是本地勾选数组。
 func TestAgentCheckboxesShowGlobalMultiOptions(t *testing.T) {
 	h := uxBenchAgentHarness(t, 12, nil)
 	h.tt.SetSize(1200, 780)
@@ -163,38 +168,52 @@ func TestAgentCheckboxesShowGlobalMultiOptions(t *testing.T) {
 			t.Fatalf("retired sandbox UI still visible: %q", retired)
 		}
 	}
-	scrollAgentTriggerVisible(t, h, "workbuddy")
-	for _, option := range []string{"jushu", "workbuddy", "codex"} {
-		info, ok := h.tt.AccessByRole(ui.RoleCheckBox, option)
-		if !ok || info.Bounds.W <= 0 || info.Bounds.H <= 0 || info.Bounds.W > 560 {
-			t.Fatalf("agent checkbox %q invalid: %+v ok=%v", option, info, ok)
+	scrollAgentTriggerVisible(t, h, "WorkBuddy")
+	for _, row := range []string{"Jushu 聚数", "WorkBuddy", "Codex"} {
+		info, ok := h.tt.AccessByRole(ui.RoleSwitch, row)
+		if !ok || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+			t.Fatalf("agent switch %q invalid: %+v ok=%v", row, info, ok)
 		}
-		if info.Checked != (option == "jushu") {
-			t.Fatalf("initial agent checkbox %q checked=%v", option, info.Checked)
+		if info.Checked {
+			t.Fatalf("initial agent switch %q must be unchecked (no connection records)", row)
 		}
 	}
 
-	if err := h.tt.Click("workbuddy"); err != nil {
-		t.Fatal(err)
+	// 接入开关需要至少一个模型；真实点击开关中心而不是行标题文本。
+	h.a.setAllAgentSyncModels(true)
+	h.tt.Frame()
+	scrollAgentTriggerVisible(t, h, "WorkBuddy")
+	info, ok := h.tt.AccessByRole(ui.RoleSwitch, "WorkBuddy")
+	if !ok {
+		t.Fatal("WorkBuddy switch not visible")
 	}
+	h.tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
 	h.runAll()
 	h.tt.Frame()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 1}) {
-		t.Fatalf("agent checkbox toggle did not multi-select: %v", h.a.agentSyncPage.view.Agents)
+	if _, ok := h.a.agentSyncPage.connections[ports.AgentWorkbuddy]; !ok {
+		t.Fatalf("switch click did not register WorkBuddy connection: %s", b6SafePageSummary(&h.a.agentSyncPage))
 	}
-	wb, _ := h.tt.AccessByRole(ui.RoleCheckBox, "workbuddy")
-	js, _ := h.tt.AccessByRole(ui.RoleCheckBox, "jushu")
-	if !wb.Checked || !js.Checked {
-		t.Fatalf("checkbox checked states out of sync: workbuddy=%v jushu=%v", wb.Checked, js.Checked)
+	wb, _ := h.tt.AccessByRole(ui.RoleSwitch, "WorkBuddy")
+	js, _ := h.tt.AccessByRole(ui.RoleSwitch, "Jushu 聚数")
+	if !wb.Checked || js.Checked {
+		t.Fatalf("switch checked states out of sync: workbuddy=%v jushu=%v", wb.Checked, js.Checked)
 	}
 
-	if err := h.tt.Click("jushu"); err != nil {
-		t.Fatal(err)
+	// 再点同一开关断开：连接记录移除、开关回落。
+	scrollAgentTriggerVisible(t, h, "WorkBuddy")
+	info, ok = h.tt.AccessByRole(ui.RoleSwitch, "WorkBuddy")
+	if !ok {
+		t.Fatal("WorkBuddy switch lost after connect")
 	}
+	h.tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
 	h.runAll()
 	h.tt.Frame()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{1}) {
-		t.Fatalf("unchecking jushu did not leave workbuddy only: %v", h.a.agentSyncPage.view.Agents)
+	if _, ok := h.a.agentSyncPage.connections[ports.AgentWorkbuddy]; ok {
+		t.Fatal("second switch click did not remove WorkBuddy connection")
+	}
+	wb, _ = h.tt.AccessByRole(ui.RoleSwitch, "WorkBuddy")
+	if wb.Checked {
+		t.Fatal("WorkBuddy switch must fall back to unchecked after disconnect")
 	}
 }
 
@@ -260,7 +279,7 @@ func TestAgentCatalogUsesKeyedStableList(t *testing.T) {
 }
 
 // TestAPIKeyNamingAndTokensHeader 验收文案口径：页面与导航统一 “API Key”，
-// 表头 Tokens 改为中文。
+// 账单表头 Token 列统一用 “Token” 字样。
 func TestAPIKeyNamingAndTokensHeader(t *testing.T) {
 	h := newHarness(t)
 	h.startAuthenticated()
@@ -274,8 +293,8 @@ func TestAPIKeyNamingAndTokensHeader(t *testing.T) {
 	h2 := newB3SnapshotHarness(t, false, 1200, 780)
 	h2.a.navigate(RouteBilling)
 	h2.runAll()
-	if !h2.tt.HasText("词元") {
-		t.Fatalf("账单表头缺少中文 Tokens 名称: %q", h2.tt.Texts())
+	if !h2.tt.HasText("输入 Token") {
+		t.Fatalf("账单表头缺少 Token 列名: %q", h2.tt.Texts())
 	}
 }
 
@@ -317,26 +336,37 @@ func TestRetryLabelAfterDangerFailure(t *testing.T) {
 	}
 }
 
-// TestSubscriptionPaymentReasonNearCTA 验收计划：支付不可用原因靠近 CTA，
-// 方案卡片在按钮附近就地说明，而不是只留在页脚。
-func TestSubscriptionPaymentReasonNearCTA(t *testing.T) {
+// TestSubscriptionPaymentOpensCashierPanel 验收计划：付费方案 CTA 发起真实
+// 支付并打开收银台面板（商品、金额、链接与复制/打开/关闭操作齐备），
+// 支付结束后到账提示刷新订阅数据。
+func TestSubscriptionPaymentOpensCashierPanel(t *testing.T) {
 	h := newB5SnapshotHarness(t, false, 1440, 960)
 	h.a.navigate(RouteSubscription)
 	h.runAll()
 	if !h.tt.HasText("升级到 Max") {
 		t.Fatalf("订阅目录未加载: %q", h.tt.Texts())
 	}
-	cta, ok := h.tt.AccessByRole(ui.RoleButton, "升级到 Max")
-	if !ok {
+	if _, ok := h.tt.AccessByRole(ui.RoleButton, "升级到 Max"); !ok {
 		t.Fatalf("付费方案 CTA 不存在: %v", buttonsOf(h.tt))
 	}
-	// 原因说明必须与 CTA 同卡相邻：纵向距离在一个卡片高度以内。
-	reason, ok := findNearestTextBelow(h.tt, "支付尚未开放", cta.Bounds.Y)
-	if !ok {
-		t.Fatalf("CTA 附近没有支付不可用原因: %q", h.tt.Texts())
+	installPaymentStub(h)
+	h.a.paymentPollDelay = time.Millisecond
+	h.tt.Scroll(900, 500, 0, 620)
+	h.tt.Frame()
+	if err := h.tt.Click("升级到 Max"); err != nil {
+		t.Fatal(err)
 	}
-	if reason.Y-cta.Bounds.Y > 220 {
-		t.Fatalf("支付原因距离 CTA 过远: cta=%+v reason=%+v", cta.Bounds, reason)
+	h.runAll()
+	for _, text := range []string{"支付宝支付", "Max", "复制链接", "在浏览器打开", "关闭"} {
+		if !h.tt.HasText(text) {
+			t.Fatalf("收银台面板缺少 %q: %q", text, h.tt.Texts())
+		}
+	}
+	if h.a.subscriptionPage.payment == nil || h.a.subscriptionPage.payment.Polling {
+		t.Fatalf("同步驱动下支付应已到账停止轮询: %+v", h.a.subscriptionPage.payment)
+	}
+	if h.a.subscriptionPage.view.Toast.Msg != "支付成功，权益已到账。" {
+		t.Fatalf("到账提示缺失: %q", h.a.subscriptionPage.view.Toast.Msg)
 	}
 }
 

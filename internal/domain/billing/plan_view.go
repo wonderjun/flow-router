@@ -50,6 +50,7 @@ func ResolveCtaLabel(state PlanState, planName string, hasSubscription bool) str
 
 // PlanView 订阅档位卡展示视图模型（Plan 投影：价格转元、特性回退兜底）。
 type PlanView struct {
+	PlanID      string
 	Code        string
 	Name        string
 	Price       float64 // 每订阅周期价格（元，priceCents / 100）
@@ -61,9 +62,11 @@ type PlanView struct {
 
 // PackView 增购积分包展示视图模型。
 type PackView struct {
+	PackID  string
 	Name    string
 	Credits float64 // 积分数量（非法值归零）
 	Price   float64 // 价格（元）
+	Kind    string  // pack / recharge（经 EffectivePackKind 归一化）
 }
 
 // MapRemotePlans 远端档位列表映射为展示视图模型（特性列表空则回退兜底）。
@@ -75,6 +78,7 @@ func MapRemotePlans(remote []Plan) []PlanView {
 			features = FallbackFeatures(plan.PlanCode)
 		}
 		views = append(views, PlanView{
+			PlanID:      plan.PlanID,
 			Code:        plan.PlanCode,
 			Name:        plan.PlanName,
 			Price:       centsToYuan(plan.PriceCents),
@@ -92,9 +96,11 @@ func MapRemotePacks(remote []Pack) []PackView {
 	views := make([]PackView, 0, len(remote))
 	for _, pack := range remote {
 		views = append(views, PackView{
+			PackID:  pack.PackID,
 			Name:    pack.PackName,
 			Credits: parseDecimalNumber(pack.Credits),
 			Price:   centsToYuan(pack.PriceCents),
+			Kind:    EffectivePackKind(pack.Kind),
 		})
 	}
 	return views

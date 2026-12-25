@@ -1,0 +1,35 @@
+#!/bin/bash
+# make build 把本目录前置到 PATH，MyGo 调用的 codesign 就是本脚本。
+# MyGo 以真实身份签名时固定带 --timestamp，codesign 要向 Apple 时间戳服务器
+# timestamp.apple.com 取回安全时间戳；本机网络到它间歇性超时（codesign 约等 15 秒），
+# 签名以 "A timestamp was expected but was not found" 失败。这里只重试带时间戳且
+# 因时间戳失败的签名调用，其余调用原样交给 /usr/bin/codesign。
+
+real=/usr/bin/codesign
+attempts=4
+
+wants_timestamp=false
+for arg in "$@"; do
+  case "$arg" in
+    --timestamp=none) wants_timestamp=false ;;
+    --timestamp|--timestamp=*) wants_timestamp=true ;;
+  esac
+done
+if ! $wants_timestamp; then
+  exec "$real" "$@"
+fi
+
+for attempt in $(seq 1 "$attempts"); do
+  out=$("$real" "$@" 2>&1)
+  status=$?
+  if [ "$status" -eq 0 ] || ! grep -qi timestamp <<<"$out"; then
+    [ -n "$out" ] && printf '%s\n' "$out"
+    exit "$status"
+  fi
+  if [ "$attempt" -lt "$attempts" ]; then
+    echo "codesign: 时间戳服务器请求失败（第 $attempt/$attempts 次），2 秒后重试" >&2
+    sleep 2
+  fi
+done
+printf '%s\n' "$out"
+exit "$status"

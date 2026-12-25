@@ -772,3 +772,99 @@ func TestMalformedAndAmbiguousInputsRejected(t *testing.T) {
 		}
 	})
 }
+
+// TestCleanupWithEmptyAPIKeyOnlyRemovesManagedUnits 锁定关闭开关的契约：
+// APIKey=="" + Models==nil 的显式清理在 Plan/Apply 中只产生删除——不渲染
+// provider、不写空 apiKey、不触碰 codex auth.json 的 OPENAI_API_KEY。
+// 带模型的写入仍拒绝空明文。
+func TestCleanupWithEmptyAPIKeyOnlyRemovesManagedUnits(t *testing.T) {
+	ctx := context.Background()
+	for _, agent := range ports.AgentOrder {
+		t.Run(string(agent), func(t *testing.T) {
+			target, home, _ := newTestTarget(t)
+			writeReq := requestForTest(agent, "key-1", "chat-g1", "chat-both")
+			applyOK(t, target, writeReq, false)
+
+			offReq := ports.AgentSyncRequest{
+				Location: writeReq.Location, KeyID: "key-1", APIKey: "", Models: nil,
+			}
+			preview, err := target.Plan(ctx, offReq)
+			if err != nil {
+				t.Fatalf("cleanup Plan must not reject empty APIKey: %v", err)
+			}
+			if len(preview.Added) != 0 || len(preview.Updated) != 0 {
+				t.Fatalf("cleanup preview must only contain removals: added=%v updated=%v removed=%v",
+					preview.Added, preview.Updated, preview.Removed)
+			}
+			if len(preview.Conflicts) != 0 {
+				t.Fatalf("cleanup must never conflict (unmanaged entries stay): %v", preview.Conflicts)
+			}
+			if len(preview.Removed) == 0 && preview.Revision != "" {
+				t.Fatalf("cleanup after a full managed write must remove owned units: %+v", preview)
+			}
+			result, err := target.Apply(ctx, offReq, preview.Revision, false)
+			if err != nil {
+				t.Fatalf("cleanup Apply failed: %v", err)
+			}
+			if result.Added != 0 || result.Updated != 0 {
+				t.Fatalf("cleanup Apply must not write entries: %+v", result)
+			}
+			// 落盘文件不得出现空明文写入；config 里原有的明文只能是被保留的
+			// 非托管内容，本测试只有托管写入，清理后一律不应再出现密钥字段。
+			err = filepath.WalkDir(home, func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				text := string(data)
+				for _, empty := range []string{`"apiKey": ""`, `"apiKey":""`, `api_key = ""`, "apiKey: ''", `apiKey: ""`} {
+					if strings.Contains(text, empty) {
+						t.Fatalf("cleanup wrote empty apiKey into %s", path)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	// 带模型写入仍拒绝空明文（防止放宽后的回归）。
+	t.Run("write still requires plaintext", func(t *testing.T) {
+		target, _, _ := newTestTarget(t)
+		req := requestForTest(ports.AgentJushu, "key-1", "chat-g1")
+		req.APIKey = ""
+		if _, err := target.Plan(ctx, req); err == nil {
+			t.Fatal("Plan with models but empty APIKey must be rejected")
+		}
+	})
+
+	// codex auth.json 在清理时逐字节保留（含既有 OPENAI_API_KEY 与 OAuth 字段）。
+	t.Run("codex auth preserved byte for byte", func(t *testing.T) {
+		target, home, _ := newTestTarget(t)
+		writeReq := requestForTest(ports.AgentCodex, "key-1", "chat-g1")
+		applyOK(t, target, writeReq, false)
+		authPath := filepath.Join(home, ".codex", "auth.json")
+		before := mustReadFile(t, authPath)
+
+		offReq := ports.AgentSyncRequest{Location: writeReq.Location, KeyID: "key-1", APIKey: "", Models: nil}
+		preview, err := target.Plan(ctx, offReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := target.Apply(ctx, offReq, preview.Revision, false); err != nil {
+			t.Fatal(err)
+		}
+		after := mustReadFile(t, authPath)
+		if string(before) != string(after) {
+			t.Fatalf("cleanup must not touch auth.json:\nbefore=%s\nafter=%s", before, after)
+		}
+		if !strings.Contains(string(after), testSecret) {
+			t.Fatal("managed OPENAI_API_KEY must survive cleanup (auth is intentionally preserved)")
+		}
+	})
+}

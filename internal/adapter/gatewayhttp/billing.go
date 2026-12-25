@@ -112,6 +112,69 @@ func (g *Gateway) Packs(ctx context.Context) ([]billing.Pack, error) {
 	return packs, nil
 }
 
+// CreateOrder 创建支付订单（POST /api/v1/billing/order）。写操作不重试；
+// orderId/payStatus/createdAt 任一缺失即视为不完整数据。
+func (g *Gateway) CreateOrder(ctx context.Context, in billing.CreateOrderInput) (billing.Order, error) {
+	var order billing.Order
+	if err := g.do(ctx, requestSpec{
+		method:        "POST",
+		path:          "/api/v1/billing/order",
+		body:          in,
+		authenticated: true,
+	}, &order, true); err != nil {
+		return billing.Order{}, err
+	}
+	if strings.TrimSpace(order.OrderID) == "" || strings.TrimSpace(order.PayStatus) == "" || order.CreatedAt.IsZero() {
+		return billing.Order{}, unavailable("gateway returned an incomplete order")
+	}
+	return order, nil
+}
+
+// CreateOrderPayment 发起支付（POST /api/v1/billing/order/{orderId}/pay）。
+// 业务错误（3033 支付渠道未配置、3036 订单不可支付等）透传为业务错误；
+// 收银台链接或过期时刻缺失视为不完整数据。
+func (g *Gateway) CreateOrderPayment(ctx context.Context, orderID string) (billing.PaymentCheckout, error) {
+	path, rawPath, err := endpoint("/api/v1/billing/order", orderID)
+	if err != nil {
+		return billing.PaymentCheckout{}, unavailable("invalid order id")
+	}
+	var checkout billing.PaymentCheckout
+	if err := g.do(ctx, requestSpec{
+		method:        "POST",
+		path:          path + "/pay",
+		rawPath:       rawPath + "/pay",
+		authenticated: true,
+	}, &checkout, true); err != nil {
+		return billing.PaymentCheckout{}, err
+	}
+	if strings.TrimSpace(checkout.OrderID) == "" || strings.TrimSpace(checkout.PayURL) == "" || checkout.PayExpireAt.IsZero() {
+		return billing.PaymentCheckout{}, unavailable("gateway returned an incomplete payment checkout")
+	}
+	return checkout, nil
+}
+
+// Order 查询订单（GET /api/v1/billing/order/{orderId}），供支付轮询。
+// payStatus 为空视为不完整数据。
+func (g *Gateway) Order(ctx context.Context, orderID string) (billing.Order, error) {
+	path, rawPath, err := endpoint("/api/v1/billing/order", orderID)
+	if err != nil {
+		return billing.Order{}, unavailable("invalid order id")
+	}
+	var order billing.Order
+	if err := g.do(ctx, requestSpec{
+		method:        "GET",
+		path:          path,
+		rawPath:       rawPath,
+		authenticated: true,
+	}, &order, true); err != nil {
+		return billing.Order{}, err
+	}
+	if strings.TrimSpace(order.OrderID) == "" || strings.TrimSpace(order.PayStatus) == "" || order.CreatedAt.IsZero() {
+		return billing.Order{}, unavailable("gateway returned an incomplete order")
+	}
+	return order, nil
+}
+
 func expectedPageItems(total, page, size int) int {
 	remaining := total
 	if page > 1 {

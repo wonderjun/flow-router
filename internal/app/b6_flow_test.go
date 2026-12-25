@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"flow-router/internal/domain/member"
 	"flow-router/internal/ports"
 	"flow-router/internal/ports/portstest"
-	"flow-router/internal/views/agentsync"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -28,97 +28,49 @@ const (
 func b6SafePageSummary(p *agentSyncPageState) string {
 	targets := make([]string, 0, len(p.targets))
 	for agent, t := range p.targets {
-		targets = append(targets, fmt.Sprintf("%d:inspect=%v,hasPreview=%v,hasResult=%v,err=%q,skipped=%q", agent, t.inspect.Status(), t.preview != nil, t.result != nil, t.err, t.skipped))
+		targets = append(targets, fmt.Sprintf("%d:inspect=%v,conflicts=%v,err=%q,hasResult=%v", agent, t.inspect.Status(), len(t.conflicts), t.err, t.result != nil))
 	}
 	slices.Sort(targets)
-	return fmt.Sprintf("key=%s agents=%v models=%v data=%v targets=%v busy=%s applying=%v history=%d opErr=%q notice=%q",
-		p.view.KeyID, p.view.Agents, p.view.ModelIDs, p.data.Status(), targets, p.busy, p.applying, len(p.history), p.opErr, p.notice)
+	return fmt.Sprintf("key=%s models=%v data=%v targets=%v busy=%s conns=%v opErr=%q notice=%q",
+		p.view.KeyID, p.view.ModelIDs, p.data.Status(), targets, p.busy, p.connections, p.opErr, p.notice)
 }
 
-func b6AnyPreview(p *agentSyncPageState) bool {
-	for _, t := range p.targets {
-		if t != nil && t.preview != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func b6PreviewSummaryFields(p *ports.AgentPreview) string {
-	if p == nil {
-		return ""
-	}
-	// 明文例外：AgentPreview.Files[].Content 是将要写入的文件原文，允许含 apiKey 明文；
-	// 这里只拼接摘要字段，绝不拼接 Files[].Content。
-	return strings.Join([]string{
-		p.Path, p.Revision, strings.Join(p.Added, " "), strings.Join(p.Updated, " "),
-		strings.Join(p.Removed, " "), strings.Join(p.Conflicts, " "), fmt.Sprint(p.AvailableModelsChanged),
-	}, " ")
-}
-
+// assertNoB6Plaintext 扫描全部主线程状态、投影与 UI 文本：明文只允许出现在
+// 后台 IO 闭包里（注入适配器请求），绝不进入 State、行内错误、连接记录、
+// notice/opErr、日志或任何渲染文本。开关流水线不在内存保存预览原文，
+// 因此不存在例外文本。
 func assertNoB6Plaintext(t *testing.T, h *harness) {
 	t.Helper()
 	p := &h.a.agentSyncPage
 	m := h.a.agentSyncModel()
 	parts := []string{
-		p.opErr, p.notice, p.view.KeyID, fmt.Sprint(p.view.Agents), fmt.Sprint(p.view.Overwrite),
-		strings.Join(p.view.ModelIDs, " "), fmt.Sprint(p.history), m.KeyInvalid, m.RequestHint, m.OperationErr, m.Notice,
+		p.opErr, p.notice, p.view.KeyID,
+		strings.Join(p.view.ModelIDs, " "), m.KeyInvalid, m.RequestHint, m.OperationErr, m.Notice,
 		fmt.Sprint(m.DataErr), fmt.Sprint(m.Keys), fmt.Sprint(m.Models),
 	}
-	for _, r := range p.history {
-		parts = append(parts, r.Path, r.BackupPath, r.Agent, r.KeyID)
+	for _, conn := range p.connections {
+		parts = append(parts, conn.Path, conn.BackupPath, conn.KeyID, strings.Join(conn.ModelIDs, " "))
 	}
-	for agent, tg := range p.targets {
-		if tg.request.APIKey != "" {
-			t.Fatalf("p.targets[%d].request carried plaintext", agent)
-		}
-		parts = append(parts, tg.err, tg.skipped, tg.inspect.data.Path, fmt.Sprint(tg.inspect.Err()),
-			tg.request.KeyID, fmt.Sprint(tg.request.Models), b6PreviewSummaryFields(tg.preview))
+	for _, tg := range p.targets {
+		parts = append(parts, tg.err, strings.Join(tg.conflicts, " "), tg.inspect.data.Path, fmt.Sprint(tg.inspect.Err()))
 		if tg.result != nil {
 			parts = append(parts, tg.result.Path, tg.result.BackupPath)
 		}
 	}
-	// 弹窗允许把 Files[].Content 原文渲染到 UI；仅当弹窗打开时排除弹窗自身的文本节点，
-	// 其余所有 UI 文本（含非弹窗页面文案）仍必须不含明文。弹窗关闭时扫描全部 UI 文本。
-	modalTexts := map[string]bool{"配置预览": true}
 	for _, tg := range m.Targets {
-		parts = append(parts, tg.Kind, tg.Path, tg.Err, tg.Skipped, fmt.Sprint(tg.InspectErr), b6PreviewSummaryFields(tg.Preview))
+		parts = append(parts, tg.Kind, tg.Path, tg.Err, strings.Join(tg.Conflicts, " "), fmt.Sprint(tg.InspectErr))
 		if tg.Result != nil {
 			parts = append(parts, tg.Result.Path, tg.Result.BackupPath)
-		}
-		if tg.Preview != nil {
-			for _, f := range tg.Preview.Files {
-				modalTexts[f.Content] = true
-				modalTexts[tg.Kind+"："+f.Path] = true
-			}
 		}
 	}
 	if m.Key != nil {
 		parts = append(parts, m.Key.KeyID, m.Key.Name, m.Key.KeyPrefix, m.Key.Description, m.Key.CreditUsed)
 	}
-	for _, text := range h.tt.Texts() {
-		if p.view.PreviewOpen && modalTexts[text] {
-			continue
-		}
-		parts = append(parts, text)
-	}
+	parts = append(parts, h.tt.Texts()...)
 	joined := strings.Join(parts, "\n")
 	if strings.Contains(joined, b6VaultKey1Secret) || strings.Contains(joined, b6VaultKey2Secret) {
-		t.Fatal("plaintext leaked into UI, state, summary fields, notice, or history")
+		t.Fatal("plaintext leaked into UI, state, connections, notice, or errors")
 	}
-}
-
-// b6BuildRequests 测试辅助：串起两层选择校验与逐目标请求生成。
-func b6BuildRequests(a *App, gateSecret bool) (map[int]ports.AgentSyncRequest, string, bool) {
-	sel, hint, ok := a.buildAgentSyncSelection(gateSecret)
-	if !ok {
-		return nil, hint, false
-	}
-	reqs, reqHint, reqOK := a.buildAgentSyncRequests(sel)
-	if reqHint != "" {
-		hint = reqHint
-	}
-	return reqs, hint, reqOK
 }
 
 func b6Key(id string, groups ...string) apikey.Key {
@@ -177,9 +129,6 @@ func startB6(t *testing.T) *harness {
 	if h.a.agentSyncPage.data.Status() != StatusReady || h.a.agentSyncPage.busy != "" {
 		t.Fatalf("B6 first load failed: data=%v err=%v busy=%v", h.a.agentSyncPage.data.Status(), h.a.agentSyncPage.data.Err(), h.a.agentSyncPage.busy)
 	}
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0}) {
-		t.Fatalf("first entry must default to jushu only: %v", h.a.agentSyncPage.view.Agents)
-	}
 	return h
 }
 
@@ -190,16 +139,6 @@ func b6Choose(t *testing.T, h *harness, keyID string, modelIDs ...string) {
 	for _, id := range modelIDs {
 		h.a.toggleAgentSyncModel(id, true)
 		h.runAll()
-	}
-}
-
-func b6Plan(t *testing.T, h *harness) {
-	t.Helper()
-	h.a.planAgentSync()
-	h.runAll()
-	p := &h.a.agentSyncPage
-	if t0 := p.targets[0]; t0 == nil || t0.preview == nil {
-		t.Fatalf("jushu preview missing: %s texts=%q", b6SafePageSummary(p), h.tt.Texts())
 	}
 }
 
@@ -243,6 +182,59 @@ func TestB6FirstLoadRetryAndRouteRoundTrip(t *testing.T) {
 	}
 }
 
+func TestB6InspectCoversAllAgentsInOrder(t *testing.T) {
+	h := startB6(t)
+	var kinds []ports.AgentKind
+	h.target.InspectFunc = func(_ context.Context, loc ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		kinds = append(kinds, loc.Agent)
+		return ports.AgentTargetStatus{Path: "/demo/" + string(loc.Agent) + "/config", Exists: true}, nil
+	}
+	h.a.refreshAgentSync()
+	h.runAll()
+	if !slices.Equal(kinds, ports.AgentOrder) {
+		t.Fatalf("inspect must cover all agents in AgentOrder: %v", kinds)
+	}
+	p := &h.a.agentSyncPage
+	for i := range ports.AgentOrder {
+		if tg := p.targets[i]; tg == nil || tg.inspect.Status() != StatusReady {
+			t.Fatalf("target %d inspect not ready: %+v", i, tg)
+		}
+	}
+	h.tt.Frame()
+	h.tt.Frame()
+	if len(kinds) != len(ports.AgentOrder) {
+		t.Fatalf("render frames repeated Inspect: %d", len(kinds))
+	}
+}
+
+func TestB6MultiAgentInspectFailureIsolatedPerTarget(t *testing.T) {
+	h := startB6(t)
+	h.target.InspectFunc = func(_ context.Context, loc ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		if loc.Agent == ports.AgentWorkbuddy {
+			return ports.AgentTargetStatus{}, errors.New("workbuddy 目录不可读")
+		}
+		return ports.AgentTargetStatus{Path: "/demo/" + string(loc.Agent) + ".json", Exists: true}, nil
+	}
+	h.a.refreshAgentSync()
+	h.runAll()
+
+	p := &h.a.agentSyncPage
+	if p.targets[1].inspect.Status() != StatusError || p.targets[1].inspect.Err() == nil {
+		t.Fatalf("workbuddy inspect error not recorded: %+v", p.targets[1].inspect)
+	}
+	for _, agent := range []int{0, 2, 7} {
+		if p.targets[agent].inspect.Status() != StatusReady || !p.targets[agent].inspect.Data().Exists {
+			t.Fatalf("workbuddy inspect failure affected target %d: %+v", agent, p.targets[agent].inspect)
+		}
+	}
+	h.tt.Frame()
+	for _, want := range []string{"检查失败：workbuddy 目录不可读", "未接入（检测到已有配置 /demo/jushu.json）"} {
+		if !h.tt.HasText(want) {
+			t.Fatalf("missing isolated inspect UI text %q: %q", want, h.tt.Texts())
+		}
+	}
+}
+
 func TestB6APIKeyPrefillAndProtocolGroupFiltering(t *testing.T) {
 	h := startB6(t)
 	h.a.agentSyncKeyID = "key-1"
@@ -261,10 +253,9 @@ func TestB6APIKeyPrefillAndProtocolGroupFiltering(t *testing.T) {
 		t.Fatalf("protocol/group filtering = %v", got)
 	}
 	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
-	req := h.a.agentSyncPage.targets[0].request
-	if req.KeyID != "key-1" || len(req.Models) != 1 || req.Models[0].ModelKey != "chat-g1" || req.APIKey != "" {
-		t.Fatal("metadata request mismatch or t.request carried plaintext")
+	sel, hint, ok := h.a.buildAgentSyncSelection(true)
+	if !ok || sel.keyID != "key-1" || len(sel.models) != 1 || sel.models[0].ModelKey != "chat-g1" {
+		t.Fatalf("selection mismatch: ok=%v hint=%q sel=%+v", ok, hint, sel)
 	}
 	assertNoB6Plaintext(t, h)
 }
@@ -290,83 +281,10 @@ func TestB6InvalidExpiredRevokedAndMalformedAuthorizationCannotSync(t *testing.T
 		if _, _, ok := h.a.buildAgentSyncSelection(true); ok {
 			t.Fatalf("invalid key %q produced a valid selection", id)
 		}
-		if _, _, ok := b6BuildRequests(h.a, true); ok {
-			t.Fatalf("invalid key %q produced requests", id)
-		}
 	}
 }
 
-func TestB6AgentToggleInvalidatesPreviewAndGuardsSelection(t *testing.T) {
-	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
-	inspectCalls := 0
-	h.target.InspectFunc = func(_ context.Context, loc ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		inspectCalls++
-		return ports.AgentTargetStatus{Path: "/demo/agent-home/" + string(loc.Agent) + ".json", Exists: true}, nil
-	}
-
-	h.a.toggleAgentSyncAgent(1, true)
-	h.runAll()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 1}) || b6AnyPreview(&h.a.agentSyncPage) || inspectCalls != 2 {
-		t.Fatalf("agent toggle failed to invalidate/re-inspect: %s inspects=%d", b6SafePageSummary(&h.a.agentSyncPage), inspectCalls)
-	}
-	model := h.a.agentSyncModel()
-	if len(model.Targets) != 2 || model.Targets[1].Agent != 1 || model.Targets[1].Kind != string(ports.AgentWorkbuddy) || !h.tt.HasText("workbuddy：/demo/agent-home/workbuddy.json · 目标配置已存在") {
-		t.Fatalf("agent model target projection wrong: %+v", model.Targets)
-	}
-
-	h.a.toggleAgentSyncAgent(1, true)
-	h.a.toggleAgentSyncAgent(-1, true)
-	h.a.toggleAgentSyncAgent(len(ports.AgentOrder), true)
-	h.a.toggleAgentSyncAgent(-1, false)
-	h.runAll()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 1}) || inspectCalls != 2 {
-		t.Fatal("same or invalid agent index changed selection/inspected")
-	}
-	h.a.toggleAgentSyncAgent(1, false)
-	h.runAll()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0}) || inspectCalls != 3 {
-		t.Fatalf("uncheck agent did not prune and inspect remaining: %s inspects=%d", b6SafePageSummary(&h.a.agentSyncPage), inspectCalls)
-	}
-	if _, ok := h.a.agentSyncPage.targets[1]; ok {
-		t.Fatal("deselected agent target entry was not deleted")
-	}
-
-	h.a.agentSyncPage.busy = agentsync.BusyPlanning
-	h.a.toggleAgentSyncAgent(2, true)
-	h.a.toggleAgentSyncAgent(0, false)
-	h.a.agentSyncPage.busy = agentsync.BusyNone
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0}) {
-		t.Fatal("busy guard allowed agent toggle")
-	}
-}
-
-func TestB6SelectionAndReloadInvalidatePreviewWithoutWriting(t *testing.T) {
-	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1", "chat-both")
-	b6Plan(t, h)
-	h.a.toggleAgentSyncModel("chat-both", false)
-	h.runAll()
-	if b6AnyPreview(&h.a.agentSyncPage) || h.a.agentSyncCanApply() {
-		t.Fatal("model change left an applicable preview")
-	}
-	b6Plan(t, h)
-	h.a.refreshAgentSync()
-	h.runAll()
-	if p := &h.a.agentSyncPage; p.targets[0].preview != nil || p.targets[0].request.KeyID != "" {
-		t.Fatal("reload left an old request/preview")
-	}
-	h.a.setAllAgentSyncModels(false)
-	h.runAll()
-	h.a.planAgentSync()
-	h.runAll()
-	if h.a.agentSyncPage.targets[0].preview != nil || h.a.agentSyncModel().CanPlan {
-		t.Fatal("empty model selection on absent target produced a preview or canPlan")
-	}
-}
-
-func TestB6BulkModelButtonsReplaceSelectionAndInvalidatePreviewOnce(t *testing.T) {
+func TestB6BulkModelButtonsReplaceSelectionAndInvalidateRowsOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		button  string
@@ -389,7 +307,6 @@ func TestB6BulkModelButtonsReplaceSelectionAndInvalidatePreviewOnce(t *testing.T
 				h.a.toggleAgentSyncModel(id, true)
 				h.runAll()
 			}
-			b6Plan(t, h)
 			inspectCalls = 0
 			seq := h.a.agentSyncPage.opSeq
 
@@ -401,38 +318,43 @@ func TestB6BulkModelButtonsReplaceSelectionAndInvalidatePreviewOnce(t *testing.T
 			if !slices.Equal(h.a.agentSyncPage.view.ModelIDs, tc.want) {
 				t.Fatalf("bulk selection = %v, want %v", h.a.agentSyncPage.view.ModelIDs, tc.want)
 			}
-			// 模型勾选只使预览失效：不触发任何 Inspect IO，opSeq 只随失效推进一步。
+			// 模型勾选只使行内反馈失效：不触发任何 Inspect IO，opSeq 只随失效推进一步。
 			if inspectCalls != 0 || h.a.agentSyncPage.opSeq != seq+1 {
 				t.Fatalf("bulk action triggered Inspect IO: inspects=%d opSeq=%d wantSeq=%d", inspectCalls, h.a.agentSyncPage.opSeq, seq+1)
-			}
-			if b6AnyPreview(&h.a.agentSyncPage) || h.a.agentSyncPage.targets[0].request.KeyID != "" || h.a.agentSyncCanApply() {
-				t.Fatalf("bulk change retained old preview: %s", b6SafePageSummary(&h.a.agentSyncPage))
 			}
 		})
 	}
 }
 
-func TestB6BulkModelSelectionCannotChangeDuringApply(t *testing.T) {
+func TestB6BulkModelSelectionCannotChangeDuringWrite(t *testing.T) {
 	h := startB6(t)
 	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
+	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
+		return ports.AgentPreview{Path: "/demo/x", Revision: "r", Added: []string{"chat-g1"}}, nil
+	}
 	var jobs b4JobQueue
 	h.a.async = jobs.async
-	h.a.askAgentSyncApply()
-	h.a.confirmAgentSyncApply()
+	h.a.toggleAgentSyncAgent(0, true)
+	if h.a.agentSyncPage.write == nil {
+		t.Fatal("write did not start")
+	}
 	before := slices.Clone(h.a.agentSyncPage.view.ModelIDs)
 
 	h.a.setAllAgentSyncModels(true)
 	h.a.setAllAgentSyncModels(false)
-	if !slices.Equal(h.a.agentSyncPage.view.ModelIDs, before) || !h.a.agentSyncPage.applying || len(jobs.jobs) != 1 {
-		t.Fatalf("in-flight Apply allowed selection changes: ids=%v jobs=%d state=%s", h.a.agentSyncPage.view.ModelIDs, len(jobs.jobs), b6SafePageSummary(&h.a.agentSyncPage))
+	h.a.selectAgentSyncKey("key-2")
+	if !slices.Equal(h.a.agentSyncPage.view.ModelIDs, before) || len(jobs.jobs) != 1 {
+		t.Fatalf("in-flight write allowed selection changes: ids=%v jobs=%d state=%s", h.a.agentSyncPage.view.ModelIDs, len(jobs.jobs), b6SafePageSummary(&h.a.agentSyncPage))
+	}
+	if h.a.agentSyncPage.view.KeyID != "key-1" {
+		t.Fatal("in-flight write allowed key change")
 	}
 }
 
-// TestB6ModelSelectionNeverInspectsButAgentAndRefreshDo 锁定
-// “预览失效/目标 Inspect 失效”拆分：连续勾选、全选、换密钥不发起任何
-// Inspect IO；进入页面、Agent 勾选变化与显式刷新才会按当前选中集合重新 Inspect。
-func TestB6ModelSelectionNeverInspectsButAgentAndRefreshDo(t *testing.T) {
+// TestB6ModelSelectionNeverInspectsButEntryAndRefreshDo 锁定
+// “行内反馈失效/目标 Inspect 失效”拆分：连续勾选、全选、换密钥不发起任何
+// Inspect IO；进入页面与显式刷新才对全部 Agent 批量 Inspect。
+func TestB6ModelSelectionNeverInspectsButEntryAndRefreshDo(t *testing.T) {
 	h := startB6(t)
 	inspectCalls := 0
 	h.target.InspectFunc = func(_ context.Context, loc ports.AgentLocation) (ports.AgentTargetStatus, error) {
@@ -441,8 +363,8 @@ func TestB6ModelSelectionNeverInspectsButAgentAndRefreshDo(t *testing.T) {
 	}
 	h.a.refreshAgentSync()
 	h.runAll()
-	if inspectCalls != 1 {
-		t.Fatalf("explicit refresh did not inspect once for single selection: %d", inspectCalls)
+	if inspectCalls != len(ports.AgentOrder) {
+		t.Fatalf("explicit refresh did not inspect all agents once: %d", inspectCalls)
 	}
 
 	h.a.selectAgentSyncKey("key-1")
@@ -455,39 +377,29 @@ func TestB6ModelSelectionNeverInspectsButAgentAndRefreshDo(t *testing.T) {
 	h.runAll()
 	h.a.setAllAgentSyncModels(false)
 	h.runAll()
-	if inspectCalls != 1 {
+	if inspectCalls != len(ports.AgentOrder) {
 		t.Fatalf("key/model selection triggered Inspect IO: %d", inspectCalls)
 	}
 	if len(h.a.agentSyncModel().Models) == 0 {
 		t.Fatal("catalog disappeared after selection churn")
 	}
 
-	h.a.toggleAgentSyncAgent(1, true)
-	h.runAll()
-	if inspectCalls != 3 || h.a.agentSyncPage.targets[1].inspect.data.Path != "/demo/agent-home/workbuddy/config" {
-		t.Fatalf("agent toggle did not inspect all selected targets: %d", inspectCalls)
-	}
-	h.a.toggleAgentSyncAgent(0, false)
-	h.runAll()
-	if inspectCalls != 4 || h.a.agentSyncPage.targets[0] != nil {
-		t.Fatalf("unchecking jushu left target entry or skipped inspect: calls=%d", inspectCalls)
-	}
 	h.a.refreshAgentSync()
 	h.runAll()
-	if inspectCalls != 5 || h.a.agentSyncPage.targets[1].inspect.data.Path != "/demo/agent-home/workbuddy/config" {
-		t.Fatalf("refresh did not inspect selected agent target: %d", inspectCalls)
+	if inspectCalls != 2*len(ports.AgentOrder) {
+		t.Fatalf("second refresh did not inspect all agents: %d", inspectCalls)
 	}
 	h.tt.Frame()
 	h.tt.Frame()
-	if inspectCalls != 5 {
+	if inspectCalls != 2*len(ports.AgentOrder) {
 		t.Fatalf("render frames repeated Inspect: %d", inspectCalls)
 	}
 }
 
-// TestB6FailedApplyCrossRouteRefreshesTargetOnReturn 锁定 P2 回归：
-// 离页发生在 Apply 失败完成之前或之后，回页都必须重新 Inspect ——
-// 目标失效与 Apply 取消解耦，不得因错误分支提前返回而沿用陈旧缓存。
-func TestB6FailedApplyCrossRouteRefreshesTargetOnReturn(t *testing.T) {
+// TestB6FailedWriteCrossRouteRefreshesTargetOnReturn 锁定回归：
+// 离页发生在写入失败完成之前或之后，回页都必须重新 Inspect ——
+// 目标失效与写入取消解耦，不得因错误分支提前返回而沿用陈旧缓存。
+func TestB6FailedWriteCrossRouteRefreshesTargetOnReturn(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		returnBeforeEnd bool
@@ -498,22 +410,23 @@ func TestB6FailedApplyCrossRouteRefreshesTargetOnReturn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := startB6(t)
 			b6Choose(t, h, "key-1", "chat-g1")
-			b6Plan(t, h)
 			exists := false
 			inspectCalls := 0
 			h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
 				inspectCalls++
 				return ports.AgentTargetStatus{Path: "/demo/agent-home/.jushu/models.json", Exists: exists}, nil
 			}
+			h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
+				return ports.AgentPreview{Path: "/demo/agent-home/.jushu/models.json", Revision: "r", Added: []string{"chat-g1"}}, nil
+			}
 			h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
 				return ports.AgentSyncResult{}, ports.ErrAgentConfigChanged
 			}
 			var jobs b4JobQueue
 			h.a.async = jobs.async
-			h.a.askAgentSyncApply()
-			h.a.confirmAgentSyncApply()
-			if !h.a.agentSyncPage.applying {
-				t.Fatal("apply did not start")
+			h.a.toggleAgentSyncAgent(0, true)
+			if h.a.agentSyncPage.write == nil {
+				t.Fatal("write did not start")
 			}
 			// 写入被拒的同时外部仍创建了配置：失败完成时必须能观察新状态。
 			exists = true
@@ -530,17 +443,17 @@ func TestB6FailedApplyCrossRouteRefreshesTargetOnReturn(t *testing.T) {
 			if tc.returnBeforeEnd {
 				h.a.navigate(RouteAgentSync)
 				h.runAll()
-				// Apply 在途（busy）：即使已回页也不得发起 Inspect。
+				// 写入在途（busy）：即使已回页也不得发起 Inspect。
 				if inspectCalls != 0 {
-					t.Fatalf("in-flight apply allowed inspect: %d", inspectCalls)
+					t.Fatalf("in-flight write allowed inspect: %d", inspectCalls)
 				}
 				before := inspectCalls
 				drain() // 失败完成释放 busy → 仍在 Agent 页，立即补发 Inspect。
 				if inspectCalls <= before {
-					t.Fatal("failed apply did not re-inspect on the agent route")
+					t.Fatal("failed write did not re-inspect on the agent route")
 				}
 			} else {
-				drain() // Apply 失败完成（离页状态）：保持 Idle，回页再补读。
+				drain() // 写入失败完成（离页状态）：保持 Idle，回页再补读。
 				if h.a.agentSyncPage.targets[0].inspect.Status() != StatusIdle {
 					t.Fatalf("off-route completion must leave inspect idle: %+v", h.a.agentSyncPage.targets[0].inspect)
 				}
@@ -553,433 +466,16 @@ func TestB6FailedApplyCrossRouteRefreshesTargetOnReturn(t *testing.T) {
 				}
 			}
 			t0 := h.a.agentSyncPage.targets[0]
-			if h.a.agentSyncPage.applying || t0.err == "" || h.a.agentSyncPage.notice == "" {
-				t.Fatalf("apply failure did not settle: %+v", b6SafePageSummary(&h.a.agentSyncPage))
+			if h.a.agentSyncPage.write != nil {
+				t.Fatalf("write did not settle: %+v", b6SafePageSummary(&h.a.agentSyncPage))
 			}
 			if t0.inspect.Status() != StatusReady || !t0.inspect.Data().Exists {
-				t.Fatalf("stale target state survived failed apply round trip: %+v", t0.inspect)
+				t.Fatalf("stale target state survived failed write round trip: %+v", t0.inspect)
 			}
-			// 新目标状态必须反映到空清空门控：先清空模型选择再校验。
-			h.a.toggleAgentSyncModel("chat-g1", false)
-			h.runAll()
-			if len(h.a.agentSyncPage.view.ModelIDs) != 0 {
-				t.Fatalf("model deselect failed: %+v", h.a.agentSyncPage.view.ModelIDs)
-			}
-			if _, hint, ok := b6BuildRequests(h.a, true); !ok || !strings.Contains(hint, "清空已有托管项") {
-				t.Fatalf("empty clear still gated by stale state: ok=%v hint=%q", ok, hint)
-			}
-			if len(h.a.agentSyncPage.history) != 0 || t0.result != nil {
-				t.Fatalf("failed apply leaked result/history: %+v", b6SafePageSummary(&h.a.agentSyncPage))
+			if _, ok := h.a.agentSyncPage.connections[ports.AgentJushu]; ok {
+				t.Fatal("failed write leaked a connection record")
 			}
 		})
-	}
-}
-
-func TestB6MultiAgentLocationsMapToSelectedKinds(t *testing.T) {
-	h := startB6(t)
-	var inspectLocations, planLocations []ports.AgentLocation
-	h.target.InspectFunc = func(_ context.Context, loc ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		inspectLocations = append(inspectLocations, loc)
-		return ports.AgentTargetStatus{Path: "/demo/agent-home/" + string(loc.Agent) + ".json", Exists: true}, nil
-	}
-	h.target.PlanFunc = func(_ context.Context, req ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		planLocations = append(planLocations, req.Location)
-		return ports.AgentPreview{Path: "/demo/" + string(req.Location.Agent) + ".json", Revision: "r1", Added: []string{"chat-g1"}}, nil
-	}
-	b6Choose(t, h, "key-1", "chat-g1")
-
-	h.a.toggleAgentSyncAgent(2, true) // 乱序勾选，内部仍按升序规范
-	h.a.toggleAgentSyncAgent(1, true) // Inspect 在途 busy 期间守卫拦截第二次 toggle
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 2}) {
-		t.Fatalf("busy guard did not hold during Inspect: %v", h.a.agentSyncPage.view.Agents)
-	}
-	h.runAll()
-	h.a.toggleAgentSyncAgent(1, true)
-	h.runAll()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 1, 2}) {
-		t.Fatalf("Agents not normalized ascending: %v", h.a.agentSyncPage.view.Agents)
-	}
-	wantLocs := []ports.AgentLocation{
-		{UserID: "u1", Agent: ports.AgentJushu},
-		{UserID: "u1", Agent: ports.AgentWorkbuddy},
-		{UserID: "u1", Agent: ports.AgentCodex},
-	}
-	if len(inspectLocations) != 5 || !slices.Equal(inspectLocations[len(inspectLocations)-3:], wantLocs) {
-		t.Fatalf("inspect locations = %+v, want last three %+v", inspectLocations, wantLocs)
-	}
-	for i, tg := range h.a.agentSyncModel().Targets {
-		if tg.Agent != i || tg.Kind != string(wantLocs[i].Agent) || tg.InspectErr != nil {
-			t.Fatalf("model target[%d] mismatch: %+v", i, tg)
-		}
-	}
-	b6Plan(t, h)
-	if !slices.Equal(planLocations, wantLocs) || h.a.agentSyncPage.opErr != "" {
-		t.Fatalf("plan locations = %+v, want %+v", planLocations, wantLocs)
-	}
-
-	h.a.refreshAgentSync()
-	h.runAll()
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	h.runAll()
-	if !slices.Equal(h.a.agentSyncPage.view.Agents, []int{0, 1, 2}) || !slices.Equal(inspectLocations[len(inspectLocations)-3:], wantLocs) {
-		t.Fatalf("refresh/return lost multi-agent selection: %v %v", h.a.agentSyncPage.view.Agents, inspectLocations)
-	}
-}
-
-func TestB6ExistingConfigAllowsExplicitEmptySelectionClear(t *testing.T) {
-	h := startB6(t)
-	h.a.selectAgentSyncKey("key-1")
-	h.runAll()
-	if m := h.a.agentSyncModel(); m.CanPlan || !strings.Contains(m.RequestHint, "不会创建空配置") {
-		t.Fatalf("empty selection on absent target allowed plan: canPlan=%v hint=%q", m.CanPlan, m.RequestHint)
-	}
-	var planCalls int
-	h.target.PlanFunc = func(_ context.Context, req ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		planCalls++
-		if len(req.Models) != 0 {
-			t.Fatalf("clear request carried models: %+v", req.Models)
-		}
-		return ports.AgentPreview{Path: "/demo/existing.json", Revision: "clear-r", Removed: []string{"managed-a", "managed-b"}}, nil
-	}
-	h.a.planAgentSync()
-	h.runAll()
-	if planCalls != 0 || h.a.agentSyncPage.targets[0].preview != nil {
-		t.Fatalf("absent target ran empty Plan: calls=%d", planCalls)
-	}
-
-	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		return ports.AgentTargetStatus{Path: "/demo/existing.json", Exists: true}, nil
-	}
-	// 目标状态变化后由显式刷新重新 Inspect；密钥重选只失效预览，不再 Inspect。
-	h.a.refreshAgentSync()
-	h.runAll()
-	if len(h.a.agentSyncPage.view.ModelIDs) != 0 {
-		t.Fatal("empty selection setup failed")
-	}
-	if _, hint, ok := b6BuildRequests(h.a, true); !ok || !strings.Contains(hint, "清空已有托管项") {
-		t.Fatalf("existing config did not allow explicit clear request: ok=%v hint=%q", ok, hint)
-	}
-	if m := h.a.agentSyncModel(); !m.CanPlan || !strings.Contains(m.RequestHint, "清空已有托管项") {
-		t.Fatalf("existing config did not enable clear preview: canPlan=%v hint=%q", m.CanPlan, m.RequestHint)
-	}
-	var applies atomic.Int32
-	h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
-		applies.Add(1)
-		return ports.AgentSyncResult{Path: "/demo/existing.json", Removed: 2}, nil
-	}
-	b6Plan(t, h)
-	if applies.Load() != 0 || !h.a.agentSyncCanApply() || !h.tt.HasText("managed-a") || !h.tt.HasText("managed-b") {
-		t.Fatalf("clear preview gating failed: applies=%d state=%s", applies.Load(), b6SafePageSummary(&h.a.agentSyncPage))
-	}
-	h.a.askAgentSyncApply()
-	h.tt.Frame()
-	if !h.tt.HasText("本次删除：managed-a、managed-b") || !h.tt.HasText("jushu → /demo/existing.json：新增 0 · 更新 0 · 删除 2") {
-		t.Fatalf("final clear confirmation lacks summary: %q", h.tt.Texts())
-	}
-	h.a.confirmAgentSyncApply()
-	h.runAll()
-	if applies.Load() != 1 || len(h.a.agentSyncPage.history) != 1 || h.a.agentSyncPage.history[0].Removed != 2 {
-		t.Fatalf("explicit clear mismatch: applies=%d history=%+v", applies.Load(), h.a.agentSyncPage.history)
-	}
-	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		return ports.AgentPreview{Path: "/demo/existing.json", Revision: "no-op-r"}, nil
-	}
-	b6Plan(t, h)
-	if applies.Load() != 1 || h.a.agentSyncCanApply() || !strings.Contains(h.a.agentSyncPage.notice, "无需写入") {
-		t.Fatalf("no-op clear performed a write: applies=%d notice=%q", applies.Load(), h.a.agentSyncPage.notice)
-	}
-}
-
-func TestB6ConflictRequiresExplicitOverwriteAndFinalConfirmCanCancel(t *testing.T) {
-	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1")
-	var plans, applies atomic.Int32
-	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		plans.Add(1)
-		return ports.AgentPreview{Path: "/demo/config.json", Revision: "r1", Updated: []string{"chat-g1"}, Removed: []string{"old-managed"}, Conflicts: []string{"foreign-id"}}, nil
-	}
-	h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
-		applies.Add(1)
-		return ports.AgentSyncResult{}, nil
-	}
-	b6Plan(t, h)
-	if plans.Load() != 1 || applies.Load() != 0 || h.a.agentSyncCanApply() {
-		t.Fatalf("conflict was not gated: plans=%d applies=%d", plans.Load(), applies.Load())
-	}
-	h.a.askAgentSyncApply()
-	if h.a.agentSyncPage.view.ConfirmOpen {
-		t.Fatal("conflict opened write confirmation without overwrite consent")
-	}
-	h.a.setAgentSyncOverwrite(0, true)
-	if !h.a.agentSyncCanApply() {
-		t.Fatal("explicit overwrite did not enable confirmation")
-	}
-	h.a.askAgentSyncApply()
-	h.tt.Frame()
-	if !h.tt.HasText("确认写入全局配置") || !h.tt.HasText("foreign-id") || !h.tt.HasText("old-managed") {
-		t.Fatalf("final confirmation lacks safe summary: %q", h.tt.Texts())
-	}
-	h.a.cancelAgentSyncApply()
-	if h.a.agentSyncPage.view.ConfirmOpen || applies.Load() != 0 {
-		t.Fatal("cancel submitted a write")
-	}
-	b6Plan(t, h)
-	if h.a.agentSyncPage.view.Overwrite[0] || h.a.agentSyncCanApply() {
-		t.Fatal("new preview inherited overwrite consent")
-	}
-}
-
-func TestB6PreviewThenSinglePendingSafeApplyAndHistory(t *testing.T) {
-	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1")
-	var plans, applies atomic.Int32
-	var appliedRequest ports.AgentSyncRequest
-	var revision string
-	var overwrite bool
-	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		plans.Add(1)
-		return ports.AgentPreview{Path: "/demo/result.json", Revision: "revision-1", Added: []string{"chat-g1"}}, nil
-	}
-	h.target.ApplyFunc = func(_ context.Context, req ports.AgentSyncRequest, rev string, allow bool) (ports.AgentSyncResult, error) {
-		applies.Add(1)
-		appliedRequest, revision, overwrite = req, rev, allow
-		return ports.AgentSyncResult{Path: "/demo/result.json", BackupPath: "/demo/result.json.bak", Added: 1}, nil
-	}
-	b6Plan(t, h)
-	if applies.Load() != 0 {
-		t.Fatal("preview performed a write")
-	}
-	var jobs b4JobQueue
-	h.a.async = jobs.async
-	h.a.askAgentSyncApply()
-	h.a.confirmAgentSyncApply()
-	h.a.confirmAgentSyncApply()
-	if len(jobs.jobs) != 1 || applies.Load() != 0 || !h.a.agentSyncPage.applying {
-		t.Fatalf("confirmation not single-flight: jobs=%d applies=%d state=%s", len(jobs.jobs), applies.Load(), b6SafePageSummary(&h.a.agentSyncPage))
-	}
-	h.tt.Frame()
-	b4DismissPendingDialog(t, h)
-	if !h.a.agentSyncPage.applying {
-		t.Fatal("Escape dismissed a pending write")
-	}
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	h.a.confirmAgentSyncApply()
-	if len(jobs.jobs) != 1 {
-		t.Fatal("route round trip queued a concurrent write")
-	}
-	jobs.runNext(t)
-	h.runAll()
-	if applies.Load() != 1 || revision != "revision-1" || overwrite || appliedRequest.KeyID != "key-1" || appliedRequest.Location.UserID != "u1" || appliedRequest.APIKey != b6VaultKey1Secret {
-		t.Fatalf("immutable request mismatch: applies=%d rev=%q overwrite=%v key=%s agent=%s", applies.Load(), revision, overwrite, appliedRequest.KeyID, appliedRequest.Location.Agent)
-	}
-	t0 := h.a.agentSyncPage.targets[0]
-	if len(h.a.agentSyncPage.history) != 1 || h.a.agentSyncPage.history[0].Agent != string(ports.AgentJushu) || t0.result == nil || t0.result.BackupPath == "" || t0.preview != nil ||
-		!h.tt.HasText("已写入 · 新增 1 · 更新 0 · 删除 0") || h.tt.HasText("最近写入结果") {
-		t.Fatalf("success/history missing: %s", b6SafePageSummary(&h.a.agentSyncPage))
-	}
-	assertNoB6Plaintext(t, h)
-}
-
-func TestB6EmptyFailedAndChangedPreviewNeverWrite(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		plan       ports.AgentPreview
-		planErr    error
-		applyErr   error
-		wantErr    string
-		wantReplan bool
-	}{
-		{name: "空预览", plan: ports.AgentPreview{Path: "/demo/empty", Revision: "r"}, wantErr: "没有差异"},
-		{name: "预览失败", planErr: errors.New("只读失败"), wantErr: "预览失败"},
-		{name: "配置变化", plan: ports.AgentPreview{Path: "/demo/config", Revision: "r", Added: []string{"chat-g1"}}, applyErr: ports.ErrAgentConfigChanged, wantErr: "重新生成预览", wantReplan: true},
-		{name: "普通写失败", plan: ports.AgentPreview{Path: "/demo/config", Revision: "r", Added: []string{"chat-g1"}}, applyErr: errors.New("原子写失败"), wantErr: "未自动重试"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := startB6(t)
-			b6Choose(t, h, "key-1", "chat-g1")
-			var applies atomic.Int32
-			h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) { return tc.plan, tc.planErr }
-			h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
-				applies.Add(1)
-				return ports.AgentSyncResult{}, tc.applyErr
-			}
-			h.a.planAgentSync()
-			h.runAll()
-			if tc.applyErr == nil {
-				h.a.askAgentSyncApply()
-				h.a.confirmAgentSyncApply()
-				h.runAll()
-				t0 := h.a.agentSyncPage.targets[0]
-				summary := t0.err + h.a.agentSyncPage.opErr + h.a.agentSyncPage.notice
-				if applies.Load() != 0 || h.a.agentSyncCanApply() || !strings.Contains(summary, tc.wantErr) {
-					t.Fatalf("empty/failed plan wrote or lost explanation: applies=%d summary=%q", applies.Load(), summary)
-				}
-				return
-			}
-			if h.a.agentSyncPage.targets[0].preview == nil {
-				t.Fatal("valid preview missing")
-			}
-			h.a.askAgentSyncApply()
-			h.a.confirmAgentSyncApply()
-			h.runAll()
-			t0 := h.a.agentSyncPage.targets[0]
-			if applies.Load() != 1 || len(h.a.agentSyncPage.history) != 0 || !strings.Contains(t0.err, tc.wantErr) ||
-				h.a.agentSyncPage.notice != "部分 Agent 未写入，详见各 Agent 结果。" {
-				t.Fatalf("failure semantics mismatch: applies=%d history=%d targetErr=%q notice=%q", applies.Load(), len(h.a.agentSyncPage.history), t0.err, h.a.agentSyncPage.notice)
-			}
-			if tc.wantReplan && t0.preview != nil {
-				t.Fatal("changed config kept a stale preview")
-			}
-		})
-	}
-}
-
-func TestB6StalePlanCannotReplaceNewPreview(t *testing.T) {
-	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1")
-	var jobs b4JobQueue
-	h.a.async = jobs.async
-	plans := 0
-	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
-		plans++
-		return ports.AgentPreview{Path: "/demo/config", Revision: string(rune('0' + plans)), Added: []string{"chat-g1"}}, nil
-	}
-	h.a.planAgentSync()
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	if len(jobs.jobs) != 3 {
-		t.Fatalf("want old Plan plus fresh metadata/Inspect jobs, got %d", len(jobs.jobs))
-	}
-	jobs.jobs[0], jobs.jobs[1] = jobs.jobs[1], jobs.jobs[0]
-	jobs.runNext(t) // 先完成回页元数据，旧 Plan 仍留在队列中。
-	jobs.jobs[0], jobs.jobs[1] = jobs.jobs[1], jobs.jobs[0]
-	jobs.runNext(t) // 完成新回页 Inspect。
-	h.runAll()
-	h.a.async = func(fn func()) { fn() }
-	h.a.planAgentSync()
-	h.runAll()
-	newRevision := h.a.agentSyncPage.targets[0].preview.Revision
-	jobs.runNext(t) // 旧 Plan 的 dispatcher 回调此时才执行。
-	h.runAll()
-	if t0 := h.a.agentSyncPage.targets[0]; t0.preview == nil || t0.preview.Revision != newRevision {
-		t.Fatalf("stale plan replaced current preview: %+v", t0.preview)
-	}
-}
-
-func TestB6LocalIODoesNotStartAfterSessionInvalidated(t *testing.T) {
-	h := startB6(t)
-	var calls atomic.Int32
-	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		calls.Add(1)
-		return ports.AgentTargetStatus{}, nil
-	}
-	h.a.clearTokens() // 模拟后台已终结身份、匿名 UI 尚未投递的窗口。
-	h.a.inspectAgentTargets()
-	h.runAll()
-	if calls.Load() != 0 || h.a.agentSyncPage.targets[0].inspect.Status() != StatusError {
-		t.Fatalf("local IO started without a session: calls=%d inspect=%+v", calls.Load(), h.a.agentSyncPage.targets[0].inspect)
-	}
-}
-
-func TestB6LateInspectIsCanceledAndCannotPaintReturnedPage(t *testing.T) {
-	h := startB6(t)
-	started, canceled := make(chan struct{}), make(chan struct{})
-	h.target.InspectFunc = func(ctx context.Context, _ ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		close(started)
-		<-ctx.Done()
-		close(canceled)
-		return ports.AgentTargetStatus{Path: "/demo/stale-inspect.json", Exists: true}, ctx.Err()
-	}
-	h.a.async = func(fn func()) { go fn() }
-	h.a.inspectAgentTargets()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Inspect did not start")
-	}
-	h.a.navigate(RouteOverview)
-	select {
-	case <-canceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("route leave did not cancel Inspect")
-	}
-	h.target.InspectFunc = nil
-	h.a.async = func(fn func()) { fn() }
-	h.a.navigate(RouteAgentSync)
-	h.runAll()
-	t0 := h.a.agentSyncPage.targets[0]
-	if t0.inspect.Status() != StatusReady || t0.inspect.Data().Path != "/demo/agent-home/.jushu/models.json" {
-		t.Fatalf("stale Inspect painted returned page: %+v", t0.inspect)
-	}
-}
-
-func TestB6RouteReturnRefreshesTargetExistence(t *testing.T) {
-	h := startB6(t)
-	exists := false
-	inspectCalls := 0
-	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		inspectCalls++
-		return ports.AgentTargetStatus{Path: "/demo/agent-home/.jushu/models.json", Exists: exists}, nil
-	}
-	// 显式刷新触发一次目标 Inspect；此后的模型勾选只失效预览，不再 Inspect。
-	h.a.refreshAgentSync()
-	h.runAll()
-	h.a.selectAgentSyncKey("key-1")
-	h.runAll()
-	if m := h.a.agentSyncModel(); m.CanPlan || !strings.Contains(m.RequestHint, "不会创建空配置") || inspectCalls != 1 {
-		t.Fatalf("absent target allowed empty clear or selection re-inspected: canPlan=%v calls=%d", m.CanPlan, inspectCalls)
-	}
-
-	exists = true
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	h.runAll()
-	if m := h.a.agentSyncModel(); !m.CanPlan || !strings.Contains(m.RequestHint, "清空已有托管项") || inspectCalls != 2 {
-		t.Fatalf("return did not observe created target: canPlan=%v hint=%q calls=%d", m.CanPlan, m.RequestHint, inspectCalls)
-	}
-
-	exists = false
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	h.runAll()
-	if m := h.a.agentSyncModel(); m.CanPlan || !strings.Contains(m.RequestHint, "不会创建空配置") || inspectCalls != 3 {
-		t.Fatalf("return kept stale existing target: canPlan=%v hint=%q calls=%d", m.CanPlan, m.RequestHint, inspectCalls)
-	}
-	h.tt.Frame()
-	h.tt.Frame()
-	if inspectCalls != 3 {
-		t.Fatalf("render frames repeated Inspect: calls=%d", inspectCalls)
-	}
-}
-
-func TestB6QueuedOldInspectCannotPaintNewRouteGeneration(t *testing.T) {
-	h := startB6(t)
-	var jobs b4JobQueue
-	h.a.async = jobs.async
-	inspectCalls := 0
-	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
-		inspectCalls++
-		path := "/demo/stale-inspect.json"
-		if inspectCalls > 1 {
-			path = "/demo/fresh-inspect.json"
-		}
-		return ports.AgentTargetStatus{Path: path, Exists: true}, nil
-	}
-	h.a.inspectAgentTargets()
-	h.a.navigate(RouteOverview)
-	h.a.navigate(RouteAgentSync)
-	if len(jobs.jobs) != 3 {
-		t.Fatalf("want old Inspect plus fresh metadata/Inspect jobs, got %d", len(jobs.jobs))
-	}
-	for i := 0; i < 3; i++ {
-		jobs.runNext(t)
-	}
-	h.runAll()
-	t0 := h.a.agentSyncPage.targets[0]
-	if inspectCalls != 2 || t0.inspect.Status() != StatusReady || t0.inspect.Data().Path != "/demo/fresh-inspect.json" {
-		t.Fatalf("old Inspect painted new generation: calls=%d inspect=%+v", inspectCalls, t0.inspect)
 	}
 }
 
@@ -993,7 +489,6 @@ func TestB6B4HandoffReplacesSelectionAndConsumesID(t *testing.T) {
 		t.Fatalf("first B4 handoff was not consumed: selected=%q pending=%q", h.a.agentSyncPage.view.KeyID, h.a.agentSyncKeyID)
 	}
 	b6Choose(t, h, "key-1", "chat-g1", "chat-both")
-	b6Plan(t, h)
 
 	h.a.navigate(RouteAPIKeys)
 	h.runAll()
@@ -1006,9 +501,6 @@ func TestB6B4HandoffReplacesSelectionAndConsumesID(t *testing.T) {
 	if !slices.Equal(p.view.ModelIDs, []string{"chat-both"}) {
 		t.Fatalf("handoff did not prune incompatible models: %v", p.view.ModelIDs)
 	}
-	if b6AnyPreview(p) || p.targets[0].request.KeyID != "" || h.a.agentSyncCanApply() {
-		t.Fatalf("handoff retained an applicable old preview: %s", b6SafePageSummary(p))
-	}
 	h.a.navigate(RouteOverview)
 	h.a.navigate(RouteAgentSync)
 	h.runAll()
@@ -1020,7 +512,6 @@ func TestB6B4HandoffReplacesSelectionAndConsumesID(t *testing.T) {
 func TestB6OrdinaryReturnReconcilesChangedKeyAndModelMetadata(t *testing.T) {
 	h := startB6(t)
 	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
 	h.gw.ListKeysFunc = func(context.Context) ([]apikey.Key, error) {
 		return []apikey.Key{b6Key("key-1", "g2")}, nil
 	}
@@ -1034,9 +525,6 @@ func TestB6OrdinaryReturnReconcilesChangedKeyAndModelMetadata(t *testing.T) {
 	if p.data.Status() != StatusReady || p.view.KeyID != "key-1" || len(p.view.ModelIDs) != 0 || len(h.a.agentSyncModel().Models) != 1 || h.a.agentSyncModel().Models[0].ModelKey != "chat-g2" {
 		t.Fatalf("ordinary return used stale metadata: data=%+v view=%+v models=%+v", p.data, p.view, h.a.agentSyncModel().Models)
 	}
-	if b6AnyPreview(p) || p.targets[0].request.KeyID != "" || h.a.agentSyncCanApply() {
-		t.Fatalf("metadata change retained old preview: %s", b6SafePageSummary(p))
-	}
 }
 
 func TestB6B4HandoffRejectsKeyRevokedAfterB4CachedIt(t *testing.T) {
@@ -1049,7 +537,7 @@ func TestB6B4HandoffRejectsKeyRevokedAfterB4CachedIt(t *testing.T) {
 	h.a.syncAPIKeyToAgent("key-1") // B4 仍持有更新前的有效元数据，交接只传 ID。
 	h.runAll()
 	p := &h.a.agentSyncPage
-	if p.data.Status() != StatusReady || p.view.KeyID != "" || h.a.agentSyncKeyID != "" || !strings.Contains(p.notice, "无效、已过期或已撤销") || h.a.agentSyncCanApply() {
+	if p.data.Status() != StatusReady || p.view.KeyID != "" || h.a.agentSyncKeyID != "" || !strings.Contains(p.notice, "无效、已过期或已撤销") {
 		t.Fatalf("revoked key was accepted from stale Sync cache: data=%+v view=%+v model=%+v", p.data, p.view, h.a.agentSyncModel())
 	}
 	h.a.navigate(RouteOverview)
@@ -1060,14 +548,16 @@ func TestB6B4HandoffRejectsKeyRevokedAfterB4CachedIt(t *testing.T) {
 	}
 }
 
-func TestB6B4HandoffDuringApplyKeepsSingleWrite(t *testing.T) {
+func TestB6B4HandoffDuringWriteKeepsSingleWrite(t *testing.T) {
 	h := startB6(t)
 	h.a.navigate(RouteAPIKeys)
 	h.runAll()
 	h.a.navigate(RouteAgentSync)
 	h.runAll()
 	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
+	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
+		return ports.AgentPreview{Path: "/demo/applied-a.json", Revision: "r", Added: []string{"chat-g1"}}, nil
+	}
 	var jobs b4JobQueue
 	h.a.async = jobs.async
 	applies := 0
@@ -1075,23 +565,31 @@ func TestB6B4HandoffDuringApplyKeepsSingleWrite(t *testing.T) {
 		applies++
 		return ports.AgentSyncResult{Path: "/demo/applied-a.json", Added: 1}, nil
 	}
-	h.a.askAgentSyncApply()
-	h.a.confirmAgentSyncApply()
+	h.a.toggleAgentSyncAgent(0, true)
 	h.a.navigate(RouteAPIKeys)
 	h.a.syncAPIKeyToAgent("key-2")
-	if !h.a.agentSyncPage.applying || h.a.agentSyncPage.view.KeyID != "key-2" {
-		t.Fatalf("handoff disturbed in-flight Apply gate: %s", b6SafePageSummary(&h.a.agentSyncPage))
+	if h.a.agentSyncPage.write == nil || h.a.agentSyncPage.view.KeyID != "key-2" {
+		t.Fatalf("handoff disturbed in-flight write gate: %s", b6SafePageSummary(&h.a.agentSyncPage))
 	}
-	h.a.confirmAgentSyncApply()
-	if applies != 0 {
-		t.Fatal("concurrent Apply executed on caller thread")
+	// 在途写入期间开第二个开关：必须被行内拒绝，不新增任何后台 job
+	//（交接导航自身的元数据/Probe job 已计入计数，用差值断言）。
+	jobsBefore := len(jobs.jobs)
+	h.a.toggleAgentSyncAgent(1, true)
+	if len(jobs.jobs) != jobsBefore {
+		t.Fatal("concurrent write executed or queued on caller thread")
+	}
+	if h.a.agentSyncPage.targets[1].err == "" {
+		t.Fatal("concurrent write must be rejected with a row error")
 	}
 	drainB6Jobs(t, h, &jobs)
-	if applies != 1 || h.a.agentSyncPage.applying || len(h.a.agentSyncPage.history) != 1 || h.a.agentSyncPage.history[0].KeyID != "key-1" {
-		t.Fatalf("in-flight Apply result mismatch: applies=%d state=%s", applies, b6SafePageSummary(&h.a.agentSyncPage))
+	if applies != 1 || h.a.agentSyncPage.write != nil {
+		t.Fatalf("in-flight write result mismatch: applies=%d state=%s", applies, b6SafePageSummary(&h.a.agentSyncPage))
 	}
-	if h.a.agentSyncPage.data.Status() != StatusReady || h.a.agentSyncPage.view.KeyID != "key-2" || !slices.Equal(h.a.agentSyncPage.view.ModelIDs, []string{}) {
-		t.Fatalf("handoff metadata did not settle after Apply: %s", b6SafePageSummary(&h.a.agentSyncPage))
+	if _, ok := h.a.agentSyncPage.connections[ports.AgentJushu]; !ok {
+		t.Fatal("in-flight write success must register connection")
+	}
+	if h.a.agentSyncPage.data.Status() != StatusReady || h.a.agentSyncPage.view.KeyID != "key-2" {
+		t.Fatalf("handoff metadata did not settle after write: %s", b6SafePageSummary(&h.a.agentSyncPage))
 	}
 }
 
@@ -1108,11 +606,11 @@ func TestB6LogoutCancelsLocalIOAndNewSessionRejectsLateResults(t *testing.T) {
 				return ports.AgentPreview{}, ctx.Err()
 			}
 			h.a.async = func(fn func()) { go fn() }
-			h.a.planAgentSync()
+			h.a.toggleAgentSyncAgent(0, true)
 			select {
 			case <-started:
 			case <-time.After(2 * time.Second):
-				t.Fatal("local Plan did not start")
+				t.Fatal("local write IO did not start")
 			}
 			epoch := h.a.currentEpoch()
 			if mode == "logout" {
@@ -1131,7 +629,7 @@ func TestB6LogoutCancelsLocalIOAndNewSessionRejectsLateResults(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 			h.runAll()
-			if h.a.phase != PhaseAnonymous || len(h.a.agentSyncPage.history) != 0 || b6AnyPreview(&h.a.agentSyncPage) {
+			if h.a.phase != PhaseAnonymous || len(h.a.agentSyncPage.connections) != 0 {
 				t.Fatalf("old IO state survived %s: %+v", mode, b6SafePageSummary(&h.a.agentSyncPage))
 			}
 			// 直接预置新身份，模拟随后登录；旧回调即使仍在队列也不能落入新页。
@@ -1145,17 +643,19 @@ func TestB6LogoutCancelsLocalIOAndNewSessionRejectsLateResults(t *testing.T) {
 			h.a.enterAgentSync()
 			h.runAll()
 			p := &h.a.agentSyncPage
-			if p.data.Status() != StatusReady || p.targets[0] == nil || p.targets[0].request.KeyID != "" || len(p.history) != 0 {
+			if p.data.Status() != StatusReady || len(p.connections) != 0 || p.write != nil {
 				t.Fatalf("late result entered new session: %+v", b6SafePageSummary(p))
 			}
 		})
 	}
 }
 
-func TestB6LateApplySuccessCannotEnterNewAccount(t *testing.T) {
+func TestB6LateWriteSuccessCannotEnterNewAccount(t *testing.T) {
 	h := startB6(t)
 	b6Choose(t, h, "key-1", "chat-g1")
-	b6Plan(t, h)
+	h.target.PlanFunc = func(context.Context, ports.AgentSyncRequest) (ports.AgentPreview, error) {
+		return ports.AgentPreview{Path: "/demo/old-account.json", Revision: "r", Added: []string{"chat-g1"}}, nil
+	}
 	started, release := make(chan struct{}), make(chan struct{})
 	h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
 		close(started)
@@ -1163,13 +663,12 @@ func TestB6LateApplySuccessCannotEnterNewAccount(t *testing.T) {
 		return ports.AgentSyncResult{Path: "/demo/old-account.json", Added: 1}, nil
 	}
 	h.a.async = func(fn func()) { go fn() }
-	h.a.askAgentSyncApply()
-	h.a.confirmAgentSyncApply()
+	h.a.toggleAgentSyncAgent(0, true)
 	<-started
 	h.a.Logout()
 	close(release)
 	h.runAll()
-	if len(h.a.agentSyncPage.history) != 0 || (h.a.agentSyncPage.targets[0] != nil && h.a.agentSyncPage.targets[0].result != nil) {
+	if len(h.a.agentSyncPage.connections) != 0 {
 		t.Fatal("committed old-account result entered anonymous state")
 	}
 	h.a.async = func(fn func()) { fn() }
@@ -1181,32 +680,144 @@ func TestB6LateApplySuccessCannotEnterNewAccount(t *testing.T) {
 	h.a.activeRoute = RouteAgentSync
 	h.a.enterAgentSync()
 	h.runAll()
-	if len(h.a.agentSyncPage.history) != 0 || (h.a.agentSyncPage.targets[0] != nil && h.a.agentSyncPage.targets[0].result != nil) {
-		t.Fatal("old Apply result/history entered new account")
+	if len(h.a.agentSyncPage.connections) != 0 || h.a.agentSyncPage.write != nil {
+		t.Fatal("old write result entered new account")
 	}
 }
 
-func TestB6CodexMultiModelPreviewHint(t *testing.T) {
+func TestB6LocalIODoesNotStartAfterSessionInvalidated(t *testing.T) {
 	h := startB6(t)
-	b6Choose(t, h, "key-1", "chat-g1", "chat-both")
-	// 默认只勾 jushu：无 codex 提示。
-	if h.tt.HasText("通过 /model 切换") {
-		t.Fatal("codex hint shown before codex selected")
+	var calls atomic.Int32
+	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		calls.Add(1)
+		return ports.AgentTargetStatus{}, nil
 	}
-	h.a.toggleAgentSyncAgent(2, true)
+	h.a.clearTokens() // 模拟后台已终结身份、匿名 UI 尚未投递的窗口。
+	h.a.inspectAgentTargets(false)
 	h.runAll()
-	if !h.tt.HasText("通过 /model 切换") {
-		t.Fatalf("codex /model hint missing when codex+jushu both checked: %q", h.tt.Texts())
+	if calls.Load() != 0 || h.a.agentSyncPage.targets[0].inspect.Status() != StatusError {
+		t.Fatalf("local IO started without a session: calls=%d inspect=%+v", calls.Load(), h.a.agentSyncPage.targets[0].inspect)
 	}
-	h.a.toggleAgentSyncAgent(0, false)
-	h.runAll()
-	if !h.tt.HasText("通过 /model 切换") {
-		t.Fatal("codex /model hint missing for codex-only selection")
+}
+
+func TestB6LateInspectIsCanceledAndCannotPaintReturnedPage(t *testing.T) {
+	h := startB6(t)
+	started, canceled := make(chan struct{}), make(chan struct{})
+	h.target.InspectFunc = func(ctx context.Context, _ ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-ctx.Done()
+		select {
+		case <-canceled:
+		default:
+			close(canceled)
+		}
+		return ports.AgentTargetStatus{Path: "/demo/stale-inspect.json", Exists: true}, ctx.Err()
 	}
-	h.a.toggleAgentSyncAgent(2, false)
-	h.a.toggleAgentSyncAgent(0, true)
+	// 后台 IO 真正跑在 goroutine 上；记录其退出，改桩前先等它们结束，
+	// 否则与后台读取 InspectFunc 形成数据竞争（go test -race 可复现）。
+	// 离开页面去总览还会排队一次总览刷新（切换菜单即刷新），用 WaitGroup
+	// 跟踪全部在途任务，不能假设只有一个。
+	var ioWG sync.WaitGroup
+	h.a.async = func(fn func()) {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			fn()
+		}()
+	}
+	h.a.inspectAgentTargets(false)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Inspect did not start")
+	}
+	h.a.navigate(RouteOverview)
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("route leave did not cancel Inspect")
+	}
+	ioStopped := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ioStopped)
+	}()
+	select {
+	case <-ioStopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled Inspect did not stop")
+	}
+	h.target.InspectFunc = nil
+	h.a.async = func(fn func()) { fn() }
+	h.a.navigate(RouteAgentSync)
 	h.runAll()
-	if h.tt.HasText("通过 /model 切换") {
-		t.Fatal("codex /model hint survived unchecking codex")
+	t0 := h.a.agentSyncPage.targets[0]
+	if t0.inspect.Status() != StatusReady || t0.inspect.Data().Path != "/demo/agent-home/.jushu/models.json" {
+		t.Fatalf("stale Inspect painted returned page: %+v", t0.inspect)
+	}
+}
+
+func TestB6QueuedOldInspectCannotPaintNewRouteGeneration(t *testing.T) {
+	h := startB6(t)
+	var jobs b4JobQueue
+	h.a.async = jobs.async
+	inspectCalls := 0
+	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		inspectCalls++
+		path := "/demo/stale-inspect.json"
+		if inspectCalls > len(ports.AgentOrder) {
+			path = "/demo/fresh-inspect.json"
+		}
+		return ports.AgentTargetStatus{Path: path, Exists: true}, nil
+	}
+	h.a.inspectAgentTargets(false)
+	h.a.navigate(RouteOverview)
+	h.a.navigate(RouteAgentSync)
+	// 旧 Inspect + 总览刷新（切换菜单即刷新）+ 回页元数据 + 回页 Inspect（含连接读取）。
+	const wantJobs = 4
+	if len(jobs.jobs) != wantJobs {
+		t.Fatalf("want old Inspect, overview refresh and fresh metadata/Inspect jobs, got %d", len(jobs.jobs))
+	}
+	for i := 0; i < wantJobs; i++ {
+		jobs.runNext(t)
+	}
+	h.runAll()
+	t0 := h.a.agentSyncPage.targets[0]
+	if inspectCalls != 2*len(ports.AgentOrder) || t0.inspect.Status() != StatusReady || t0.inspect.Data().Path != "/demo/fresh-inspect.json" {
+		t.Fatalf("old Inspect painted new generation: calls=%d inspect=%+v", inspectCalls, t0.inspect)
+	}
+}
+
+func TestB6RouteReturnRefreshesTargetExistence(t *testing.T) {
+	h := startB6(t)
+	exists := false
+	inspectCalls := 0
+	h.target.InspectFunc = func(context.Context, ports.AgentLocation) (ports.AgentTargetStatus, error) {
+		inspectCalls++
+		return ports.AgentTargetStatus{Path: "/demo/agent-home/.jushu/models.json", Exists: exists}, nil
+	}
+	h.a.refreshAgentSync()
+	h.runAll()
+	before := inspectCalls
+	h.tt.Frame()
+	// 不存在的目标副标题是「未接入」，不带路径。
+	if !h.tt.HasText("未接入") {
+		t.Fatalf("absent target subtitle missing: %q", h.tt.Texts())
+	}
+
+	exists = true
+	h.a.navigate(RouteOverview)
+	h.a.navigate(RouteAgentSync)
+	h.runAll()
+	if inspectCalls <= before {
+		t.Fatal("return did not re-inspect targets")
+	}
+	h.tt.Frame()
+	if !h.tt.HasText("未接入（检测到已有配置 /demo/agent-home/.jushu/models.json）") {
+		t.Fatalf("existing target subtitle missing: %q", h.tt.Texts())
 	}
 }

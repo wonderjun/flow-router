@@ -38,7 +38,8 @@ type Auth interface {
 	ChangePassword(ctx context.Context, in member.ChangePasswordInput) error
 }
 
-// Billing 计费端口（GET /api/v1/billing/{balance,credits,usage,plans,packs}）。
+// Billing 计费端口（GET /api/v1/billing/{balance,credits,usage,plans,packs} 与
+// /api/v1/billing/order*）。
 type Billing interface {
 	// Balance 余额、当前订阅与权益矩阵。
 	Balance(ctx context.Context) (billing.Balance, error)
@@ -49,8 +50,17 @@ type Billing interface {
 	Usage(ctx context.Context, q billing.UsageQuery) (billing.Page[billing.UsageRecord], error)
 	// Plans 启用的会员档位列表（公开，无需登录；不含 free 档）。
 	Plans(ctx context.Context) ([]billing.Plan, error)
-	// Packs 启用的积分包列表（公开，无需登录）。
+	// Packs 启用的积分包列表（公开，无需登录；kind=recharge 为余额充值条目）。
 	Packs(ctx context.Context) ([]billing.Pack, error)
+	// CreateOrder 创建支付订单（POST /api/v1/billing/order），初始为待支付。
+	// 写操作不重试：适配器失败后由用户重新发起。
+	CreateOrder(ctx context.Context, in billing.CreateOrderInput) (billing.Order, error)
+	// CreateOrderPayment 发起支付（POST /api/v1/billing/order/{orderId}/pay），
+	// 返回收银台链接、二维码图片地址与支付过期时刻。订单不可支付等业务失败
+	// 以业务错误返回（如 3036）。
+	CreateOrderPayment(ctx context.Context, orderID string) (billing.PaymentCheckout, error)
+	// Order 查询订单（GET /api/v1/billing/order/{orderId}），供支付轮询。
+	Order(ctx context.Context, orderID string) (billing.Order, error)
 }
 
 // APIKeys API 密钥端口（/api/v1/apikey/*）。

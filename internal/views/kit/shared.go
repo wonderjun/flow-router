@@ -58,3 +58,109 @@ func DataAreaHeight(c *ui.Context, min, max, ratio float32) float32 {
 	}
 	return v
 }
+
+// ToastState 一次性轻提示：app 在主线程回调里调用 Show 推进 Seq，视图构建时
+// 经 ConsumeToast 弹出 Toast；每个 Seq 只弹一次。替代用 Alert 常驻显示的
+// 「已复制」「已更新」这类瞬时反馈，错误与需要用户处理的警告仍用 Alert。
+type ToastState struct {
+	Msg      string
+	Err      bool
+	Action   string
+	OnAction func()
+	Seq      int
+}
+
+// Show 记录一条普通提示。
+func (t *ToastState) Show(msg string) {
+	t.Msg, t.Err, t.Action, t.OnAction, t.Seq = msg, false, "", nil, t.Seq+1
+}
+
+// ShowError 记录一条错误提示（Toast 以错误样式显示）。
+func (t *ToastState) ShowError(msg string) {
+	t.Msg, t.Err, t.Action, t.OnAction, t.Seq = msg, true, "", nil, t.Seq+1
+}
+
+// Clear 清掉当前消息（序号保留，避免与视图已显示的序号冲突）。
+func (t *ToastState) Clear() {
+	t.Msg, t.Err, t.Action, t.OnAction = "", false, "", nil
+}
+
+// ShowAction 记录一条带按钮的提示（如「重试」）：点击按钮执行 onAction 并关闭。
+func (t *ToastState) ShowAction(msg string, err bool, action string, onAction func()) {
+	t.Msg, t.Err, t.Action, t.OnAction, t.Seq = msg, err, action, onAction, t.Seq+1
+}
+
+// ConsumeToast 弹出尚未显示过的提示；已显示的序号记在视图本地状态里
+// （ui.Local），这是构建期的一次性消费，不改变任何布局。
+func ConsumeToast(c *ui.Context, key string, t *ToastState) {
+	if t == nil || t.Msg == "" {
+		return
+	}
+	shown := ui.Local(ui.Box(c), key, func() int { return 0 })
+	if shown == nil || *shown == t.Seq {
+		return
+	}
+	*shown = t.Seq
+	addToast(c, t.Msg, t.Err, t.Action, t.OnAction)
+}
+
+// ToastOnChange 面向由投影推导出的消息（如「刷新失败，当前保留上一次列表」）：
+// 文本相对上一帧变化时弹一次，文本清空后再次出现会重新弹，避免每帧重复。
+func ToastOnChange(c *ui.Context, key, text string, err bool, action string, onAction func()) {
+	last := ui.Local(ui.Box(c), key, func() string { return "" })
+	if last == nil {
+		return
+	}
+	if text == "" {
+		*last = ""
+		return
+	}
+	if *last == text {
+		return
+	}
+	*last = text
+	addToast(c, text, err, action, onAction)
+}
+
+func addToast(c *ui.Context, msg string, err bool, action string, onAction func()) {
+	kind := ""
+	if err {
+		kind = "error"
+	}
+	c.AddToast(ui.Toast{Title: msg, Type: kind, Action: action, OnAction: onAction})
+}
+
+// ToastViewport 顶部居中的 Toast 视口（替代主题默认的底部位置）：
+// 视口是覆盖整窗、指针穿透的列，Toast 靠顶居中排列；外观沿用引擎内置
+// tooltip/toast 的反色口径（Inverse/InverseText，主题未显式设置时回落
+// Text/Background），进入时从上方滑入。品牌主题只换强调色、反色保持零值，
+// 直接取 Inverse 会得到透明背景与透明文字（空白 toast）。在根视图每帧调用一次。
+func ToastViewport(c *ui.Context) {
+	t := c.Theme()
+	fill, text := t.Inverse, t.InverseText
+	if fill == ui.Transparent {
+		fill = t.Text
+	}
+	if text == ui.Transparent {
+		text = t.Background
+	}
+	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
+		viewport.Justify(ui.Start).AlignItems(ui.Center).Padding(16)
+		for _, toast := range toasts {
+			item := ui.ToastBase(c, toast)
+			item.Root.Row().Gap(10).Padding(10, 16).Radius(8).
+				Background(fill).TextColor(text).
+				Shadow(0, 6, 20, 0, ui.RGBA(0, 0, 0, 0.18))
+			item.Root.Transition(ui.ElementTransition{Enter: &ui.Motion{Y: -8}, Exit: &ui.Motion{}})
+			item.Root.Children(func() {
+				if toast.Type == "error" {
+					ui.Icon(c, TriangleAlert).FontSize(14).TextColor(t.Danger)
+				}
+				ui.Text(c, toast.Title).FontSize(13).TextColor(text)
+				if toast.Action != "" {
+					item.ActionButton().Children(func() { ui.Text(c, toast.Action) })
+				}
+			})
+		}
+	})
+}

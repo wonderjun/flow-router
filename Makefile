@@ -10,9 +10,11 @@ dev:
 # macOS 优先用本机 Apple Development 身份签名：adhoc 签名每次构建 cdhash 都变，
 # 钥匙串会把新包当成另一个 App 重新询问「始终允许」；无可用身份时回退 adhoc。
 # 本地无公证凭据，追加 -skip-notarize 跳过公证；CI 不加此参数（由 workflow 直接调用 mygo build）。
+# MyGo 以真实身份签名时带 --timestamp，codesign 要向 Apple 时间戳服务器取回时间戳，
+# 本机网络到它间歇性超时会让签名失败；scripts/codesign-retry 前置到 PATH，只重试这类失败。
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -E -o '"(Apple Development|Mac Developer)[^"]*"' | head -1 | tr -d '"')
 build:
-	go tool mygo build $(if $(SIGN_IDENTITY),-sign "$(SIGN_IDENTITY)") -skip-notarize
+	PATH="$(CURDIR)/scripts/codesign-retry:$$PATH" go tool mygo build $(if $(SIGN_IDENTITY),-sign "$(SIGN_IDENTITY)") -skip-notarize
 
 # 测试：视图测试与 archtest 门禁都在 go test 里跑。
 test:

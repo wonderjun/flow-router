@@ -26,6 +26,7 @@ type Plan struct {
 	PlanCode        string          `json:"planCode"`
 	PlanName        string          `json:"planName"`
 	PriceCents      int64           `json:"priceCents"`      // 每订阅周期价格（分）
+	FeeCents        int64           `json:"feeCents"`        // 支付手续费（分），0 = 不加收
 	CreditsPerCycle string          `json:"creditsPerCycle"` // 每周期到账积分（十进制字符串）
 	Description     string          `json:"description"`     // 适用场景描述
 	Features        []string        `json:"features"`        // 展示文案清单
@@ -41,6 +42,8 @@ type Pack struct {
 	PackName   string `json:"packName"`
 	Credits    string `json:"credits"`    // 积分数量（十进制字符串）
 	PriceCents int64  `json:"priceCents"` // 价格（分）
+	FeeCents   int64  `json:"feeCents"`   // 支付手续费（分），0 = 不加收
+	Kind       string `json:"kind"`       // pack / recharge；缺省视为 pack
 	Status     string `json:"status"`
 	SortOrder  int    `json:"sortOrder"`
 }

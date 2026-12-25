@@ -252,7 +252,7 @@ func (a *App) finishExpiration(anonymousEpoch, epoch uint64, notice, authErr str
 	cancel()
 	a.publishIf(anonymousEpoch, func() {
 		a.resetToAnonymous()
-		a.auth.Notice = notice
+		a.auth.Toast.Show(notice)
 		a.auth.ServerError = authErr
 	})
 }

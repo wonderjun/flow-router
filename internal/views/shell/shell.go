@@ -26,6 +26,7 @@ type NavItem struct {
 var mainNav = []NavItem{
 	{"/overview", kit.Dashboard, "总览"},
 	{"/billing", kit.Receipt, "消耗账单"},
+	{"/models", kit.Boxes, "模型"},
 	{"/api-keys", kit.KeyRound, "API Key 管理"},
 	{"/agent-sync", kit.ArrowsLeftRight, "Agent 同步"},
 }
@@ -79,6 +80,7 @@ func buildSidebar(c *ui.Context, selected *string, account Account, on OnNavigat
 				ui.SidebarItem(c, mainNav[1].ID, mainNav[1].Icon, mainNav[1].Label)
 				ui.SidebarItem(c, mainNav[2].ID, mainNav[2].Icon, mainNav[2].Label)
 				ui.SidebarItem(c, mainNav[3].ID, mainNav[3].Icon, mainNav[3].Label)
+				ui.SidebarItem(c, mainNav[4].ID, mainNav[4].Icon, mainNav[4].Label)
 			})
 			ui.SidebarSection(c, "系统管理", nil, func() {
 				ui.SidebarItem(c, settingsNav[0].ID, settingsNav[0].Icon, settingsNav[0].Label)

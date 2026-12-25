@@ -139,3 +139,32 @@ func TestTrialDaysLeft(t *testing.T) {
 		}
 	})
 }
+
+// TestHasActivePaidSubscription 生效付费订阅判定：网关对到期付费档仍回传
+// planCode（过期身份保留），「已有订阅」必须同时满足付费档位且 expireAt 在未来。
+func TestHasActivePaidSubscription(t *testing.T) {
+	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		ent  *Entitlement
+		want bool
+	}{
+		{"nil", nil, false},
+		{"空档位", &Entitlement{}, false},
+		{"free", &Entitlement{PlanCode: PlanCodeFree, ExpireAt: "2026-12-09T12:00:00Z"}, false},
+		{"体验 free 未到期", &Entitlement{PlanCode: PlanCodeFree, IsTrial: true, ExpireAt: "2026-12-09T12:00:00Z"}, false},
+		{"付费未到期", &Entitlement{PlanCode: PlanCodePro, ExpireAt: "2026-12-09T12:00:00Z"}, true},
+		{"付费已到期", &Entitlement{PlanCode: PlanCodePro, ExpireAt: "2026-11-28T12:00:00Z"}, false},
+		{"恰好到期", &Entitlement{PlanCode: PlanCodePro, ExpireAt: "2026-11-29T20:00:00Z"}, false},
+		{"目录下架的付费档未到期仍算", &Entitlement{PlanCode: "legacy", ExpireAt: "2026-12-09T12:00:00Z"}, true},
+		{"付费档缺 expireAt", &Entitlement{PlanCode: PlanCodePro}, false},
+		{"付费档 expireAt 非法", &Entitlement{PlanCode: PlanCodePro, ExpireAt: "2026-12-09 12:00:00"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasActivePaidSubscription(tc.ent, now); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

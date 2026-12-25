@@ -31,7 +31,6 @@ func (a *App) SwitchAuthMode(mode auth.Mode) {
 	}
 	a.auth.Mode = mode
 	a.auth.ServerError = ""
-	a.auth.Notice = ""
 	a.auth.Touched = false
 	a.auth.CodeCooldownUntil = time.Time{}
 }
@@ -201,7 +200,7 @@ func (a *App) Register(in member.RegisterInput) {
 				return
 			}
 			a.auth.ToLoginPrefilled(in.UserName)
-			a.auth.Notice = "注册成功，已赠送 5 体验积分（30 天）"
+			a.auth.Toast.Show("注册成功，已赠送 5 体验积分（30 天）")
 		})
 	})
 }

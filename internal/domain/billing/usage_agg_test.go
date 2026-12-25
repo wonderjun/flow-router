@@ -6,17 +6,17 @@ import (
 )
 
 func TestSummarizeUsage(t *testing.T) {
-	mk := func(id string, status, billed string, in, out, cr, cw int64) UsageRecord {
+	mk := func(id string, status, billed, credits string, in, out, cr, cw int64) UsageRecord {
 		return UsageRecord{
-			RequestID: id, Status: status, BilledCredits: billed,
+			RequestID: id, Status: status, BilledCredits: billed, CreditsTotal: credits,
 			InputTokens: in, OutputTokens: out, CacheReadTokens: cr, CacheWriteTokens: cw,
 		}
 	}
 	records := []UsageRecord{
-		mk("a", UsageStatusSuccess, "0.5", 100, 50, 10, 5),
-		mk("b", UsageStatusFailed, "0", 0, 0, 0, 0),
-		mk("c", UsageStatusSuccess, "2.25", 200, 150, 20, 10),
-		mk("d", UsageStatusSuccess, "bad", 1, 2, 3, 4),
+		mk("a", UsageStatusSuccess, "0.5", "1.5", 100, 50, 10, 5),
+		mk("b", UsageStatusFailed, "0", "0", 0, 0, 0, 0),
+		mk("c", UsageStatusSuccess, "2.25", "4.5", 200, 150, 20, 10),
+		mk("d", UsageStatusSuccess, "bad", "oops", 1, 2, 3, 4),
 	}
 	s := SummarizeUsage(records)
 	if s.RequestCount != 4 {
@@ -32,10 +32,59 @@ func TestSummarizeUsage(t *testing.T) {
 	if s.TotalTokens != 555 {
 		t.Fatalf("TotalTokens = %d, want 555", s.TotalTokens)
 	}
+	if s.TotalInputTokens != 301 || s.TotalOutputTokens != 202 || s.TotalCacheReadTokens != 33 || s.TotalCacheWriteTokens != 19 {
+		t.Fatalf("token 分项 = in %d out %d cr %d cw %d", s.TotalInputTokens, s.TotalOutputTokens, s.TotalCacheReadTokens, s.TotalCacheWriteTokens)
+	}
+	if s.TotalCredits != 6 {
+		t.Fatalf("TotalCredits = %v, want 6", s.TotalCredits)
+	}
 	t.Run("空列表为零值汇总", func(t *testing.T) {
 		s := SummarizeUsage(nil)
 		if s.RequestCount != 0 || s.FailedCount != 0 || s.TotalBilledCredits != 0 || s.TotalTokens != 0 {
 			t.Fatalf("got %+v", s)
+		}
+		if s.TotalCredits != 0 || s.TotalInputTokens != 0 || s.TotalOutputTokens != 0 || s.TotalCacheReadTokens != 0 || s.TotalCacheWriteTokens != 0 {
+			t.Fatalf("got %+v", s)
+		}
+	})
+}
+
+func TestCacheHitRate(t *testing.T) {
+	mk := func(id string, status, billed string, in, out, cr, cw int64) UsageRecord {
+		return UsageRecord{
+			RequestID: id, Status: status, BilledCredits: billed, CreditsTotal: "0",
+			InputTokens: in, OutputTokens: out, CacheReadTokens: cr, CacheWriteTokens: cw,
+		}
+	}
+	t.Run("正常计算", func(t *testing.T) {
+		s := SummarizeUsage([]UsageRecord{
+			mk("a", UsageStatusSuccess, "0", 100, 0, 50, 50),
+		})
+		rate, ok := s.CacheHitRate()
+		if !ok {
+			t.Fatal("expected computable rate")
+		}
+		if rate != 0.25 { // 50 ÷ (100+50+50)
+			t.Fatalf("rate = %v, want 0.25", rate)
+		}
+	})
+	t.Run("分母为零不可计算", func(t *testing.T) {
+		s := SummarizeUsage([]UsageRecord{
+			mk("a", UsageStatusSuccess, "0", 0, 999, 0, 0),
+		})
+		if rate, ok := s.CacheHitRate(); ok || rate != 0 {
+			t.Fatalf("rate=%v ok=%v, want (0,false)", rate, ok)
+		}
+		if _, ok := (UsageSummary{}).CacheHitRate(); ok {
+			t.Fatal("zero summary should not be computable")
+		}
+	})
+	t.Run("输出 token 不计入分母", func(t *testing.T) {
+		s := SummarizeUsage([]UsageRecord{
+			mk("a", UsageStatusSuccess, "0", 0, 100000, 0, 0),
+		})
+		if _, ok := s.CacheHitRate(); ok {
+			t.Fatal("only output tokens should not produce a rate")
 		}
 	})
 }

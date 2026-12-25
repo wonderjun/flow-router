@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"flow-router/internal/domain/member"
+
+	"flow-router/internal/views/kit"
 )
 
 // Mode 登录/注册模式。
@@ -45,8 +47,8 @@ type State struct {
 	SendingCode bool
 	// ServerError 服务端错误的内联提示（空串 = 无）。
 	ServerError string
-	// Notice 成功提示（注册成功等，空串 = 无）。
-	Notice string
+	// Toast 成功提示（注册成功、密码已修改等，Toast 弹出）。
+	Toast kit.ToastState
 	// CodeCooldownUntil 验证码重发冷却截止时刻；零值 = 可发送。
 	CodeCooldownUntil time.Time
 	// Touched 用户编辑过任一字段（或尝试过提交）：为 false 时不展示

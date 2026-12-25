@@ -2,14 +2,11 @@ package app
 
 import (
 	"context"
-	"sort"
 	"time"
 
 	"flow-router/internal/domain/billing"
 	"flow-router/internal/views/overview"
 )
-
-const overviewRecentLimit = 5
 
 // overviewPageState 是 App 持有的总览页状态；Loaded 与控件身份一起重置。
 type overviewPageState struct {
@@ -65,20 +62,10 @@ func (a *App) fetchOverview(ctx context.Context, call loadCall, start, end, cuto
 		return data, err
 	}
 	records = usageRecordsInWindow(records, start, cutoff)
-	sort.SliceStable(records, func(i, j int) bool {
-		if !records[i].RequestAt.Equal(records[j].RequestAt) {
-			return records[i].RequestAt.After(records[j].RequestAt)
-		}
-		return records[i].RequestID > records[j].RequestID
-	})
 	data.WindowStart = start
 	data.WindowEnd = end
 	data.UsageEnd = cutoff
 	data.Days = billing.CreditsByDay(records, start, end.Add(-time.Nanosecond), loc)
-	if len(records) > overviewRecentLimit {
-		records = records[:overviewRecentLimit]
-	}
-	data.Recent = append([]billing.UsageRecord(nil), records...)
 	return data, nil
 }
 

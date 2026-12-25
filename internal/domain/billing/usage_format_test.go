@@ -42,6 +42,27 @@ func TestFormatCredits(t *testing.T) {
 	}
 }
 
+func TestFormatCount(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "0"},
+		{999, "999"},
+		{1000, "1,000"},
+		{373070, "373,070"},
+		{1234567890123, "1,234,567,890,123"},
+		{-1, "-1"},
+		{-999, "-999"},
+		{-373070, "-373,070"},
+	}
+	for _, tc := range cases {
+		if got := FormatCount(tc.in); got != tc.want {
+			t.Fatalf("FormatCount(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestServiceTypeLabel(t *testing.T) {
 	cases := []struct {
 		in   string

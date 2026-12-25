@@ -25,9 +25,9 @@ func TestAppLanguageIsSimplifiedChinese(t *testing.T) {
 	}
 }
 
-// TestBillingDateInputUsesChineseCalendar 验证账单日期输入在中文语言与中文
-// 区域下全程本地化：输入行是中文区域日期顺序（年在前），日历弹层的月份
-// 标题、星期表头与前后月按钮全部使用简体中文，键盘翻月仍按月份移动。
+// TestBillingDateInputUsesChineseCalendar 验证账单日期范围输入在中文语言与中文
+// 区域下全程本地化：锚点显示无歧义斜杠日期（年在前），日历弹层的双月标题、
+// 星期表头与前后月按钮全部使用简体中文。
 func TestBillingDateInputUsesChineseCalendar(t *testing.T) {
 	h := newB3SnapshotHarness(t, false, 1200, 780)
 	h.a.navigate(RouteBilling)
@@ -37,49 +37,36 @@ func TestBillingDateInputUsesChineseCalendar(t *testing.T) {
 	h.tt.Frame()
 
 	field := dateInputAt(t, h.tt, 0)
-	wantDate := zhDateOrder(h.a.billingPage.view.Start)
-	if field.Value != wantDate {
-		t.Fatalf("起始日输入 = %q, want 中文区域格式 %q（年在前）", field.Value, wantDate)
+	// 默认范围 2026-11-16 .. 2026-11-29：锚点是完整的起止对，年在前。
+	for _, fragment := range []string{"2026/11/16", "2026/11/29"} {
+		if !strings.Contains(field.Value, fragment) {
+			t.Fatalf("日期范围锚点 %q 缺少 %q", field.Value, fragment)
+		}
 	}
-	if _, err := time.Parse("1/2/2006", field.Value); err == nil {
-		t.Fatalf("起始日输入 %q 仍是美式日期顺序", field.Value)
+	if _, err := time.Parse("1/2/2006", strings.SplitN(field.Value, " ", 2)[0]); err == nil {
+		t.Fatalf("日期范围锚点 %q 仍是美式日期顺序", field.Value)
 	}
 
 	if err := h.tt.Click(field.Value); err != nil {
-		t.Fatalf("无法点击日期输入: %v", err)
+		t.Fatalf("无法点击日期范围输入: %v", err)
 	}
 	h.tt.Frame()
-	for _, text := range []string{"2026年11月", "周日", "周一", "周二", "周三", "周四", "周五", "周六"} {
+	// 起止同月时右历顺延一个月：双月并排为 2026年11月 与 2026年12月。
+	for _, text := range []string{"2026年11月", "2026年12月", "周日", "周一", "周二", "周三", "周四", "周五", "周六", "近 7 天", "近 14 天", "近 30 天"} {
 		if !h.tt.HasText(text) {
-			t.Fatalf("中文日历缺少 %q: %q", text, h.tt.Texts())
+			t.Fatalf("中文日历弹层缺少 %q: %q", text, h.tt.Texts())
 		}
 	}
-	for _, english := range []string{"November", "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"} {
+	for _, english := range []string{"November", "December", "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"} {
 		if h.tt.HasText(english) {
 			t.Fatalf("中文日历仍含英文 %q", english)
 		}
 	}
-	prev, ok := h.tt.AccessByRole(ui.RoleButton, "上个月")
-	if !ok {
+	if _, ok := h.tt.AccessByRole(ui.RoleButton, "上个月"); !ok {
 		t.Fatalf("上个月按钮缺少中文可访问名称: %+v", buttonsOf(h.tt))
 	}
 	if _, ok := h.tt.AccessByRole(ui.RoleButton, "下个月"); !ok {
 		t.Fatalf("下个月按钮缺少中文可访问名称: %+v", buttonsOf(h.tt))
-	}
-	_ = prev
-	if err := h.tt.Click("下个月"); err != nil {
-		t.Fatalf("无法点击下个月: %v", err)
-	}
-	h.tt.Frame()
-	if !h.tt.HasText("2026年12月") {
-		t.Fatalf("翻月后月份标题未变为中文十二月: %q", h.tt.Texts())
-	}
-	if err := h.tt.Click("上个月"); err != nil {
-		t.Fatalf("无法点击上个月: %v", err)
-	}
-	h.tt.Frame()
-	if !h.tt.HasText("2026年11月") {
-		t.Fatalf("回翻后月份标题未恢复: %q", h.tt.Texts())
 	}
 }
 
@@ -131,12 +118,7 @@ func TestChineseCalendarInUsRegionKeepsChineseText(t *testing.T) {
 	}
 }
 
-// zhDateOrder 断言用：中文区域的 yMd 顺序是 年/月/日（不补零），如 2026/6/2。
-func zhDateOrder(d time.Time) string {
-	return d.Format("2006/1/2")
-}
-
-// dateInputAt 返回第 n 个 DateInput（RolePopUpButton，名称含日期分隔符）的
+// dateInputAt 返回第 n 个日期输入（RolePopUpButton，值含日期分隔符）的
 // 可访问信息；找不到时直接失败。
 func dateInputAt(t *testing.T, tt *ui.Tester, n int) ui.AccessInfo {
 	t.Helper()

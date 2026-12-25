@@ -27,7 +27,7 @@ func (g *Gateway) Models(ctx context.Context) ([]catalog.Model, error) {
 		}
 	}
 	if resp.status < 200 || resp.status >= 300 {
-		return nil, unavailable("gateway returned a non-success HTTP status")
+		return nil, ports.NewStatusError(resp.status)
 	}
 	var models []catalog.Model
 	if err := decodeSuccess(resp.body, &models, true); err != nil {

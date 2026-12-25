@@ -86,10 +86,15 @@ type ProfileActions struct {
 // SubscriptionState 保存页内滚动身份与本地支付提示。
 type SubscriptionState struct {
 	Scroll ui.ScrollState
-	Notice string
+	// Toast 支付结果、支付业务错误、「收银台链接已复制」等一次性提示（Toast 弹出）。
+	Toast kit.ToastState
+	// RechargeAmount 自定义金额充值的输入草稿（元）；发起成功后清空。
+	RechargeAmount string
+	// RechargeAmountError 草稿解析失败的校验文案；非空时展示在输入下方。
+	RechargeAmountError string
 }
 
-// SubscriptionModel 是四个独立加载叶的只读合并投影。
+// SubscriptionModel 是四个独立加载叶与支付面板的只读合并投影。
 type SubscriptionModel struct {
 	Balance      billing.Balance
 	Credits      billing.CreditSummary
@@ -102,28 +107,60 @@ type SubscriptionModel struct {
 	PlansReady   bool
 	PacksReady   bool
 	Err          error
+	// PlansErr / PacksErr 是方案、加油包（含余额充值）目录各自的错误：两者独立
+	// 渲染、独立重试，Err 只承载余额/周期积分这类会员区前提的错误。
+	PlansErr error
+	PacksErr error
+	Payment  *PaymentModel
 }
 
-// SubscriptionActions 是主线程动作回调；Pay 只显示本地提示，不发起支付。
+// PaymentModel 支付面板投影：商品、金额、收银台链接、状态文案与轮询标记。
+// Pending 表示创建订单与发起支付进行中（面板尚未就绪）；Status 终态优先于
+// 过期（见 billing.PaymentTerminal）。金额单位分。
+// ClockOffset 为服务器时钟减本地时钟（app 按 checkout.serverTime 校时），
+// 面板倒计时须基于 now+ClockOffset —— 过期时刻是服务器时钟口径。
+type PaymentModel struct {
+	Pending     bool
+	TargetName  string
+	AmountCents int64
+	OrderID     string
+	PayURL      string
+	QrcodeURL   string
+	PayExpireAt time.Time
+	Status      string
+	Polling     bool
+	Err         string
+	ClockOffset time.Duration
+}
+
+// SubscriptionActions 是主线程动作回调；Pay 以支付标的为参数发起真实支付
+// （创建订单 → 收银台 → 轮询到账），Copy/Open/Close 操作当前面板。
+// SubmitRecharge 提交自定义金额充值草稿（解析校验在 app 层完成）。
 type SubscriptionActions struct {
-	Refresh func()
-	Retry   func()
-	Pay     func()
+	Refresh        func()
+	Retry          func()
+	Pay            func(target billing.PaymentTarget)
+	SubmitRecharge func()
+	CopyPayURL     func()
+	OpenPayURL     func()
+	ClosePayment   func()
 }
 
 // SubscriptionContent 复用 domain 纯函数解析后的页面内容。
 type SubscriptionContent struct {
-	Input        member.EntitlementInput
-	Plans        []billing.SubscriptionPlan
-	Packs        []billing.SubscriptionPack
-	MemberName   string
-	MemberDetail string
-	ExpiryLabel  string
-	Tone         kit.Tone
-	Trial        member.TrialPhase
+	Input           member.EntitlementInput
+	Plans           []billing.SubscriptionPlan
+	Packs           []billing.SubscriptionPack
+	MemberName      string
+	MemberDetail    string
+	ExpiryLabel     string
+	Tone            kit.Tone
+	Trial           member.TrialPhase
+	HasSubscription bool
 }
 
-// ProjectSubscription 只在四叶均有成功快照时展示；权限来自 Balance entitlement，
+// ProjectSubscription 在余额与周期积分就绪时展示（方案/加油包目录各自独立渲染，可缺席）；
+// 权限来自 Balance entitlement，
 // 周期额度只取 Credits.TotalCredits/UsedCredits，绝不使用累计发放字段。
 func ProjectSubscription(model SubscriptionModel, now time.Time) SubscriptionContent {
 	content := SubscriptionContent{Tone: kit.ToneNormal}
@@ -132,9 +169,13 @@ func ProjectSubscription(model SubscriptionModel, now time.Time) SubscriptionCon
 	}
 	ent := model.Balance.Entitlement
 	content.Input = member.EntitlementInput{IsAuthenticated: true, Entitlement: &ent, Balance: model.Balance.Balance}
-	content.Plans = billing.ResolveSubscriptionPlans(model.Plans, &ent)
+	content.Plans = billing.ResolveSubscriptionPlans(model.Plans, &ent, now)
 	content.Packs = billing.ResolveSubscriptionPacks(model.Packs, content.Input)
 	content.Trial = member.TrialState(content.Input, now)
+	// HasSubscription 判定订单类型（升级 vs 新购）：只认生效中的付费订阅——
+	// 目录下架的档位同样算（用户升级后下单走 upgrade 而不是 new）；体验 free 档、
+	// 无订阅与已到期的付费档都不算（到期用户各档走新购重新订阅）。
+	content.HasSubscription = member.HasActivePaidSubscription(&ent, now)
 	expires := ent.ExpireAt
 	if expires == "" && model.Balance.Subscription != nil {
 		expires = model.Balance.Subscription.ExpireAt
@@ -159,11 +200,19 @@ func ProjectSubscription(model SubscriptionModel, now time.Time) SubscriptionCon
 		content.Tone = kit.ToneDanger
 	case member.TrialNone:
 		content.MemberName = memberPlanName(ent.PlanCode, model.Balance.Subscription, model.Plans)
-		if ent.PlanCode == member.PlanCodeFree || ent.PlanCode == "" {
+		switch {
+		case ent.PlanCode == member.PlanCodeFree || ent.PlanCode == "":
 			content.MemberName, content.MemberDetail = "免费用户", "当前无有效订阅"
-		} else if expiry.Label == "--" {
+		case !content.HasSubscription:
+			// 付费档已到期：网关保留档位身份但权益清空，各档按新购重新订阅。
+			content.MemberName += "（已到期）"
+			content.MemberDetail = "订阅已到期，可重新订阅"
+			if content.ExpiryLabel != "" {
+				content.MemberDetail += " · 到期 " + content.ExpiryLabel
+			}
+		case expiry.Label == "--":
 			content.MemberDetail = "到期时间暂无"
-		} else {
+		default:
 			content.MemberDetail = "到期 " + expiry.Label
 			if content.ExpiryLabel != "" {
 				content.MemberDetail += " · " + content.ExpiryLabel

@@ -195,8 +195,8 @@ func TestLoginEnsureDefaultKeyFailuresAreSilentAndNeverRetry(t *testing.T) {
 
 			h.a.Login("demo", "demo123")
 			h.runAll()
-			if h.a.phase != PhaseAuthenticated || h.a.auth.ServerError != "" || h.a.auth.Notice != "" {
-				t.Fatalf("best-effort failure polluted login: phase=%v serverErr=%q notice=%q", h.a.phase, h.a.auth.ServerError, h.a.auth.Notice)
+			if h.a.phase != PhaseAuthenticated || h.a.auth.ServerError != "" || h.a.auth.Toast.Msg != "" {
+				t.Fatalf("best-effort failure polluted login: phase=%v serverErr=%q notice=%q", h.a.phase, h.a.auth.ServerError, h.a.auth.Toast.Msg)
 			}
 			if h.a.apiKeyPage.dirty != tc.wantDirty || h.a.ensureDefaultKeyRunning {
 				t.Fatalf("state mismatch: dirty=%v wantDirty=%v running=%v", h.a.apiKeyPage.dirty, tc.wantDirty, h.a.ensureDefaultKeyRunning)
@@ -420,8 +420,8 @@ func TestManualCreateRevokeDeleteMaintainKeyVault(t *testing.T) {
 	h.a.keyVault = keyVaultErrorWrapper{KeyVault: vault, deleteErr: errors.New("keychain unavailable")}
 	h.a.confirmAPIKeyAction()
 	h.runAll()
-	if h.a.apiKeyPage.view.Confirm.Open || h.a.phase != PhaseAuthenticated || !strings.Contains(h.a.apiKeyPage.view.Notice, "已删除") {
-		t.Fatalf("vault Delete failure must not affect UI delete success: confirm=%+v notice=%q", h.a.apiKeyPage.view.Confirm, h.a.apiKeyPage.view.Notice)
+	if h.a.apiKeyPage.view.Confirm.Open || h.a.phase != PhaseAuthenticated || !strings.Contains(h.a.apiKeyPage.view.Toast.Msg, "已删除") {
+		t.Fatalf("vault Delete failure must not affect UI delete success: confirm=%+v notice=%q", h.a.apiKeyPage.view.Confirm, h.a.apiKeyPage.view.Toast.Msg)
 	}
 
 	// nil vault 下手动创建/撤销/删除也不崩。

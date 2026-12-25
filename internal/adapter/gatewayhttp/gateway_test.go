@@ -118,6 +118,18 @@ func TestMalformedSuccessAndRouteErrorsAreSafe(t *testing.T) {
 	_, err := gateway.Login(context.Background(), member.LoginInput{})
 	requireKind(t, err, ports.KindUnavailable)
 	assertSafeError(t, err, "secret-body", "token")
+	// 非 2xx 归为「状态」原因：主文案带状态码，技术细节为 "HTTP <status>"，
+	// 与网络传输失败、响应解码失败区分开。
+	var e *ports.Error
+	if !errors.As(err, &e) || e.Reason != ports.UnavailableReasonStatus || e.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("non-2xx must be a status error, got %+v", e)
+	}
+	if msg := ports.ErrorMessage(err); !strings.Contains(msg, "404") {
+		t.Fatalf("status error message must carry the status code, got %q", msg)
+	}
+	if detail := ports.ErrorDetail(err); detail != "HTTP 404" {
+		t.Fatalf("status error detail = %q, want HTTP 404", detail)
+	}
 }
 
 func TestRateLimitEnvelopeIsBusiness(t *testing.T) {

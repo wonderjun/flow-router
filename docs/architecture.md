@@ -6,7 +6,7 @@
 ## 1. 定位
 
 flow-router 是 LLM 中转网关的桌面用户控制台，使用 `go.mod` 固定的
-MyGo v0.10.0 与 Go 1.27.4。原生 UI 为 GPU 绘制，无 webview、无 Bun/Node；
+MyGo v0.11.1 与 Go 1.27.4。原生 UI 为 GPU 绘制，无 webview、无 Bun/Node；
 普通测试与构建禁用 cgo，竞态检查除外。本项目独立于 `flow-desktop` 与
 `flow-core`。模块：总览 / 消耗账单 / API Key 管理 / Agent 同步 / 系统管理
 （个人信息、订阅管理、关于与更新），另有登录注册。
@@ -16,8 +16,10 @@ MyGo v0.10.0 与 Go 1.27.4。原生 UI 为 GPU 绘制，无 webview、无 Bun/No
 `keystore.NewForNamespace` 按规范化 origin 的 SHA-256 命名空间隔离写入
 MyGo Secrets。
 `FLOW_ROUTER_MODE=demo` 显式选择 fake + memstore，`make dev` 强制 demo。
-真实网关失败不得静默回退到演示数据。支付未集成；Agent 同步在 live 写
-jushu/workbuddy/codex 全局配置（明文只来自本机 `KeyVault`），在 demo 写
+真实网关失败不得静默回退到演示数据。支付经订单三端口接入（创建订单 →
+收银台链接/二维码 → app 按 3s 轮询到账，demo 由 fake 模拟，写操作不重试）；
+Agent 同步在 live 写
+jushu/workbuddy/codex/kimi-code/opencode/minimax-code/qoder/zcode 八家全局配置（明文只来自本机 `KeyVault`），在 demo 写
 `<用户数据目录>/agent-home/` 隔离 home（§10）。
 
 **当前工作树装配状态**：`main.go` 已按模式装配 `gatewayhttp` + 命名空间
@@ -43,7 +45,7 @@ internal/adapter    适配层：ports 的具体实现（只向下依赖）
     │               gatewayhttp（live 纯传输）/ fake（演示网关）/
     │               keystore（mygo.Secrets + origin 命名空间）/
     │               memstore（demo 内存 TokenStore）/
-    │               system（MyGo 桌面能力）/ agentcfg（三家全局 AgentTarget）/
+    │               system（MyGo 桌面能力）/ agentcfg（八家全局 AgentTarget）/
     │               updatefeed（MyGo 更新源：GitHub/Gitee 双镜像与偏好持久化）/
     │               adaptertest（契约套件）
 internal/archtest   架构门禁（仅 _test.go，随 go test 执行）
@@ -164,7 +166,10 @@ HTTPS 用于真实环境，HTTP 仅允许 loopback。`APIKeys.Update` 只返回 
 | | `Credits` | GET `/api/v1/billing/credits` |
 | | `Usage` | GET `/api/v1/billing/usage`（分页 + 半开时间区间） |
 | | `Plans` | GET `/api/v1/billing/plans`（公开，不含 free 档） |
-| | `Packs` | GET `/api/v1/billing/packs`（公开） |
+| | `Packs` | GET `/api/v1/billing/packs`（公开，`kind=recharge` 为余额充值条目） |
+| | `CreateOrder` | POST `/api/v1/billing/order`（orderType 1/2/3 传 planId，4/5 传 packId，写操作不重试） |
+| | `CreateOrderPayment` | POST `/api/v1/billing/order/:orderId/pay`（收银台链接/二维码/过期时刻/serverTime 校时） |
+| | `Order` | GET `/api/v1/billing/order/:orderId`（支付轮询） |
 | `APIKeys` | `List` | GET `/api/v1/apikey/list` |
 | | `Create` | POST `/api/v1/apikey/create`（明文仅本次返回） |
 | | `Update` | PUT `/api/v1/apikey/update/:keyId`（指针三态） |
@@ -192,7 +197,7 @@ HTTPS 用于真实环境，HTTP 仅允许 loopback。`APIKeys.Update` 只返回 
   不得回退明文文件；live 入口的装配状态见 §1。
 - `system`：MyGo 桌面能力（目录选择 / 剪贴板 / 外链 / 用户目录）；
   `Dialog.Open` 阻塞，只能从 goroutine 调用。
-- `agentcfg`：`ports.AgentTarget` 的 jushu/workbuddy/codex 三家实现，已在
+- `agentcfg`：`ports.AgentTarget` 的 jushu/workbuddy/codex/kimi-code/opencode/minimax-code/qoder/zcode 八家实现，已在
   `main.go` 装配；live 写全局配置，demo 写注入的 `agent-home`，所有权状态写
   应用数据目录（§10）。
 - `updatefeed`：`ports.UpdateSource` 与 `ports.Updater` 实现，已在 `main.go`
@@ -296,7 +301,8 @@ func Load[T any](a *App, st *Loaded[T], fetch func(ctx context.Context) (T, erro
   `Progress`（0–100）、`Alert`（default/warning/danger + 可选动作）、
   `EmptyState`、`LoadingState`、`ErrorState`（带重试）、`Note`（12px 下限辅助说明）、
   `PaginationBar`、`RefreshButton`、`DangerButton`、`DataAreaHeight`、
-  `CopyButton`（回调交文本，不直接碰剪贴板）、`DemoBanner`（演示模式提示条）。
+  `CopyButton`（回调交文本，不直接碰剪贴板）、`DemoBanner`（演示模式提示条）、
+  `Monogram`（无品牌图标 Agent 的首字母占位徽标）。
   图标为 Lucide SVG（ISC 许可）内嵌于 `kit/icons/`，经 `ui.MustParseSVG` 解析。
 
 ## 10. AgentTarget 全局配置、所有权与本地边界
@@ -308,11 +314,25 @@ func Load[T any](a *App, st *Loaded[T], fetch func(ctx context.Context) (T, erro
 `stateDir` 同为应用数据目录。demo **绝不读写真实 `$HOME`**。
 
 端口 `ports.AgentTarget` 保持单目标接口（`Inspect/Plan/Apply` 一次只处理一个目标），
-位置只有 `AgentLocation{UserID, Agent}`（`AgentKind` 为 `jushu`/`workbuddy`/`codex`/`kimi-code`/`opencode`/`minimax-code`/`qoder`/`zcode`，顺序由 `ports.AgentOrder` 单点定义，界面复选框与 Apply 顺序均取自它），
-已删除 `AgentScope`、`ProjectDir` 与项目目录选择。多选只在 app 与 view 层实现：
-`State.Agents` 保存选中下标（升序去重，首次进入默认 `[0]` 即 `jushu`，可全部取消），
-`State.Overwrite` 按目标下标保存覆盖勾选；`Model.Targets` 只含选中目标并按 `State.Agents`
-顺序投影，每个目标带独立的检查状态/错误、预览、覆盖勾选、跳过原因、错误与写入结果。
+位置只有 `AgentLocation{UserID, Agent}`（`AgentKind` 为 `jushu`/`workbuddy`/`codex`/`kimi-code`/`opencode`/`minimax-code`/`qoder`/`zcode`，顺序由 `ports.AgentOrder` 单点定义，界面行顺序与 Inspect 覆盖顺序均取自它），
+已删除 `AgentScope`、`ProjectDir` 与项目目录选择。交互为**每行一个开关**：
+`Model.Targets` 固定投影全部 8 个 Agent（按 `AgentOrder` 顺序），每行带独立的检查状态/错误、
+连接状态、冲突、覆盖勾选、行内错误与写入结果；右侧 `ui.Switch` 的开关态由连接记录派生，
+点击直接触发该行的接入/移除写入流水线，没有预览弹窗、确认弹窗与会话历史。
+
+开关状态由端口 `ports.AgentConnections`（`Load/Save/Remove`）持久化在
+`<homeDir>/.flow-router/agent-sync.json`（`{"version":1,"connections":[...]}`，每条含
+Agent、KeyID、ModelIDs、Path、BackupPath、UpdatedAt）：live 即 `~/.flow-router/agent-sync.json`，
+demo 落在隔离的 `agent-home` 下。适配器 `*agentcfg.Target` 同时实现 `AgentTarget` 与
+`AgentConnections`（`main.go` 将同一实例分别注入 `app.Deps.AgentTarget` 与
+`app.Deps.AgentConnections`）；读写以 `os.Root` 限定 home、逐段拒绝 symlink，
+目录 `0700`、文件 `0600`、原子写入，文件缺失按空处理。写入是「读取→修改→原子替换」，
+一致性依赖单实例：`main.go` 先取 `RequestSingleInstanceLock`，进程内写入又经
+`runAgentSyncIO` 串行；仅当系统无法创建锁文件（MyGo 此时放行启动）才可能出现两个
+实例，极端交错下后写者会覆盖先写者的记录，重新拨动一次开关即可恢复。`Load` 逐条严格校验
+（Agent 必须在 `ports.AgentOrder` 内、同一 Agent 不重复、KeyID 非空、UpdatedAt 可解析且非零，
+版本不符同样拒绝），任一不合法返回「开关状态文件损坏：<原因>」；`Save`/`Remove` 内部走同一
+`Load`，因此坏文件绝不被坏数据或静默修复覆盖——持久化失败随行内错误提示，修复文件后自动恢复。
 目标路径：
 
 ```text
@@ -327,48 +347,40 @@ zcode:     <home>/.zcode/v2/provider_config.json
 状态:      <stateDir>/agentcfg/<agent>/state.json（按 agent 隔离）
 ```
 
-- **预览原文与弹窗复核**：`AgentPreview` 为差异摘要加 `Files []AgentPreviewFile`
-  （`Path` 目标绝对路径、`Language` 为 `json`/`toml`/`yaml`/空、`Content` 原文）。预览附带将写入文件的原文
-  （与写入内容逐字节一致，含 apiKey 明文），仅在本机预览弹窗中按 Agent / 文件展示；明文不得进入
-  State、history、notice、opErr 与日志。适配器 `previewFiles` 只收集 `Exists==true` 的文件并按
-  `spec.fileNames` 顺序输出（与 Apply 遍历写入顺序一致，`Content` 直接取 `string(f.Data)` 不做任何
-  格式化或替换）。`planAgentSync` 完成写回且仍在 `RouteAgentSync` 时，任一 target 的 `preview.Files`
-  非空即置 `State.PreviewOpen=true` 自动弹出标题「配置预览」的弹窗；`invalidateAgentSyncSelection`
-  与 `leaveAgentSync` 将 `PreviewOpen` 复位为 false。有 `Files` 的目标块显示次级按钮「查看配置」调
-  `ShowPreview`（守卫登录态、`RouteAgentSync`、非 busy 且有非空 `Files`）；弹窗内 `Scroll`（最大高
-  480）按 `model.Targets` 顺序对每个有文件 target 逐文件渲染加粗 `<kind>：<file.Path>` 与
-  `file.Content`（monospace 11），宽度 `760/MaxWidth(960)`；底部「关闭」以及背景点击/Escape
-  （`modal.Dismissed()`）调 `ClosePreview`（非 `applying` 时置 false）。确认写入弹窗不受影响。
-  预览开关在 `State` 中只存 `PreviewOpen` 布尔；`Model` 中原文仅经 `Targets[*].Preview.Files[].Content` 投影。
+- **预览只在后台闭包内消费**：`AgentPreview` 为差异摘要加 `Files []AgentPreviewFile`
+  （`Path` 目标绝对路径、`Language` 为 `json`/`toml`/`yaml`/空、`Content` 原文）。适配器 `previewFiles`
+  只收集 `Exists==true` 的文件并按 `spec.fileNames` 顺序输出（与 Apply 遍历写入顺序一致，`Content`
+  直接取 `string(f.Data)` 不做任何格式化或替换）。开关流水线没有预览弹窗：`Plan` 返回的预览
+  （含 `Files[].Content` 原文与明文）只在同一次后台 IO 闭包内用于裁决冲突/空差异并立即交给
+  `Apply`，**绝不写回主线程**——内存中不保存预览原文、没有「配置预览」弹窗、没有会话历史。
+  行内只投影差异计数（`Added/Updated/Removed`）、路径、备份路径、冲突项 ID 与不含明文的中文错误。
 
-- **明文来源、可用性缓存与动作注入**：渲染投影与两层校验 `buildAgentSyncSelection` /
-  `buildAgentSyncRequests` 绝不调用 `KeyVault.Get`，各目标 `t.request`（`targets[*].request`）
-  与投影请求的 `APIKey` 恒为空，只读主线程布尔缓存 `secretAvail[keyID]`：未知 →「正在校验本机密文…」
-  且 `valid=false`；`false` →「该密钥明文不在本机，无法同步到 Agent」且 `valid=false`（明文门禁在
-  无目标 Agent 提示之前，因此 `SecretMissing` 优先级不变）。`enterAgentSync`、显式换 Key、显式
-  刷新及数据 reconcile 后通过 `probeAgentSyncSecret` 在 `a.async` 后台 best-effort 调
-  `KeyVault.Get`（nil vault 直接记 false），经 `publishIf` 回主线程只写布尔可用性（不写
-  明文回主线程），按 keyID 做
+- **明文来源、可用性缓存与动作注入**：渲染投影与选择校验 `buildAgentSyncSelection` 绝不调用
+  `KeyVault.Get`，主线程不构造任何请求结构体（开关动作在后台闭包内组装 `AgentSyncRequest`），
+  只读主线程布尔缓存 `secretAvail[keyID]`：未知 →「正在校验本机密文…」且 `valid=false`；
+  `false` →「该密钥明文不在本机，无法同步到 Agent」且 `valid=false`（未接入行副标题同时显示
+  「密钥明文不在本机」）。`enterAgentSync`、显式换 Key、显式刷新及数据 reconcile 后通过
+  `probeAgentSyncSecret` 在 `a.async` 后台 best-effort 调 `KeyVault.Get`（nil vault 直接记 false），
+  经 `publishIf` 回主线程只写布尔可用性（不写明文回主线程），按 keyID 做
   epoch + 单调序号 + 在飞去重，旧序号回调丢弃且不入库。vault 非空且缓存已知 false 时
-  投影 `SecretMissing=true`，第 3 步显示补录输入替代缺失提示：用户提交后
+  投影 `SecretMissing=true`，密钥选择卡显示补录输入：用户提交后
   `saveAgentSyncSecret` 在主线程校验非空、无空白字符且匹配 `KeyPrefix` 前缀，再经
   `runAgentSyncIO`（`BusySavingSecret`）后台 `KeyVault.Put`，明文只进入后台闭包、不进
-  主线程状态；成功经 `cacheAgentSyncSecret(keyID, true)` 解锁预览，失败记缓存 false 并写
-  不含明文的 `opErr`。真正的明文只在 `planAgentSync`/`confirmAgentSyncApply` 的
-  `runAgentSyncIO` 后台闭包里由 `readAgentSyncSecret` 读取**一次**，再逐目标复制请求填入
-  明文后调用单目标 `AgentTarget.Plan/Apply`（`injectAgentSyncSecret` 保留并复用该读取函数）；
-  动作读不到时不调用任何适配器 Plan/Apply，返回静态中文错误使全局 `opErr`
-  提示（`ErrNoKeySecret`/nil/空值用缺失提示，其他错误用不含原始错误的「无法读取本机密文…」）
-  并把可用性缓存改回 false。选择校验分两层：`buildAgentSyncSelection(gateSecret)` 校验登录态、
-  数据就绪、密钥有效、授权分组、模型合法与（`gateSecret=true` 时）明文可用性，空模型选择放行并给出
-  清空托管项提示；`buildAgentSyncRequests(sel)` 在无选中目标时返回「请选择至少一个目标 Agent。」
-  且 `ok=false`，否则为每个选中目标生成 `Location` 对应的请求。`agentSyncCanApply` 要求 selection
-  与 requests 有效、所有有预览的 `t.request` 与当前请求 `DeepEqual`，跳过「有冲突项且未勾选该目标
-  覆盖」及无差异预览的目标，至少剩一个可写目标才返回 true。适配器不接网关、不回读或推导明文，
-  只把明文写入各自目标配置及旧配置 `.bak` 备份；明文只允许再出现在 `AgentPreview.Files[].Content`
-  与本机预览弹窗渲染文本中，绝不写日志、`state.json`（只存哈希）、revision（只含明文哈希）、预览摘要字段
-  （`Added/Updated/Removed/Conflicts` 等）、`State`、`Model` 其他字段、UI `notice`/`opErr` 或 `history`
-  （历史 `Record.Agent` 记录 agent 名）。
+  主线程状态；成功经 `cacheAgentSyncSecret(keyID, true)` 解锁开关，失败记缓存 false 并写
+  不含明文的 `opErr`。真正的明文只在 `toggleAgentSyncAgent` 启动的
+  `runAgentSyncIO` 后台闭包里由 `readAgentSyncSecret` 读取**一次**，同一次闭包内注入请求依次
+  `Plan`（用预览裁决空差异/冲突）→ `Apply` → `conns.Save/Remove`；
+  读不到时不调用任何适配器 Plan/Apply，行内错误用静态中文提示
+  （`ErrNoKeySecret`/nil/空值用缺失提示，其他错误用不含原始错误的「无法读取本机密文…」）
+  并把可用性缓存改回 false。选择校验 `buildAgentSyncSelection(gateSecret)` 校验登录态、
+  数据就绪、密钥有效、授权分组、模型合法与（`gateSecret=true` 时）明文可用性；空模型选择
+  在打开开关时行内拒绝（「接入开关需要至少选择一个模型。」）。**关闭开关是独立前置**：
+  只要求登录态（userID），不要求密钥有效/模型已选/明文可用，后台闭包不读 `KeyVault`；
+  `KeyID` 取连接记录（没有记录退回当前选中密钥，再缺省为空）——适配器在 `Models` 为空时
+  允许空明文通过（带模型写入仍拒绝空明文），合并逻辑只在有模型时渲染 apiKey，
+  关闭预览只含删除（codex `auth.json` 逐字节保留）。适配器不接网关、不回读或推导明文，
+  只把明文写入各自目标配置及旧配置 `.bak` 备份；明文绝不写日志、`state.json`（只存哈希）、
+  revision（只含明文哈希）、连接记录文件、行内错误、`State`、`Model` 任何字段或 UI 文本。
 - **格式映射与冲突**（`Conflicts` 非空时 `Apply` 必须 `allowOverwrite=true`）：
   - `jushu`：只托管 `providers.flow`，字段 `name="Flow Router"`、`baseUrl=origin+"/v1"`、
     `apiKey=明文`、`api="openai-completions"`；`models` 每项含 `id`、`contextWindow`、
@@ -448,13 +460,12 @@ zcode:     <home>/.zcode/v2/provider_config.json
     `manualProviderModelRules[]` 原样保留且同一模型已有 manual 规则时跳过不重复；两个数组
     始终保留。其他 provider 规则、`providerOrder`、`defaultModelSelection` 原样保留。
     托管单元 `flow`（不含模型 ID 列表）与 `flow/<id>`。
-  - **空模型选择的显式清理**：仅删除/移除仍匹配所有权哈希的托管项（jushu 只删仍托管的
+  - **关闭开关的显式清理（`Models=nil`）**：仅删除/移除仍匹配所有权哈希的托管项（jushu 只删仍托管的
     `flow` provider，`defaultModel` 保持原样；workbuddy 删仍托管模型及受管 filter
     ID；codex 删仍托管的根行与 flow 表，`auth.json` 保持不动并保留仍匹配的 auth 所有权
     哈希；kimi-code/opencode/minimax-code/qoder/zcode 删仍托管的模型单元，仅当没有未托管
-    的 `flow` 模型剩余时才删 `flow` provider 单元），非托管条目一律原样保留。多选下 app 对每个目标按各自 `inspect` 是否就绪且
-    已存在（`Exists`）决定是否对其执行空选预览：不存在的目标在该目标块提示「不会创建空配置」
-    而不调用其 Plan，不影响其他已存在目标生成清空预览；全部选中目标都不可空选预览时不发起 Plan。
+    的 `flow` 模型剩余时才删 `flow` provider 单元），非托管条目一律原样保留。关闭开关
+    始终以 `Models=nil` 走同一流水线：空预览（目标已无托管项）直接移除连接记录不产生写入。
 - **所有权与两阶段状态机**：`state.json`（version 1）只含 `units`（单元名→`sha256:` 哈希）、
   workbuddy 可选 `availableModels`（哈希与受管 ID 列表）与可选 `pending`（目标前后联合
   指纹哈希及 `unitsBefore`/`availableModelsBefore`），严格拒绝重复 JSON 键/大小写别名/
@@ -469,33 +480,35 @@ zcode:     <home>/.zcode/v2/provider_config.json
   校验并基于最新快照重算合并结果后才建目录与写入。所有文件读写以 `os.Root` 限定在注入
   的 home/state 根下，逐段拒绝 symlink/非目录/非普通文件，目录权限 `0700`、文件 `0600`；
   Inspect/Plan 只读且不创建任何目录。多文件不声称跨进程事务原子性，崩溃由 pending 恢复。
-- **并发与缓存失效**：Inspect、Plan、Apply 各自只发起**一次** `runAgentSyncIO`
-  （`BusyInspecting`/`BusyPlanning`/`BusyApplying`），绑定 `sessionEpoch` 与操作代次
-  `opSeq`，在后台 work 闭包内对选中的多个目标按 `view.Agents`（升序，即 jushu → workbuddy → codex）
-  顺序调用单目标 `Inspect`/`Plan`/`Apply`，work 只写局部切片、不读 `p.*`/`a.profile`，done 回调经
-  dispatcher 在主线程复核 `opSeq` 与 epoch 后逐目标写回 `p.targets[agent]`。
-  - **Inspect**：`inspectAgentTargets` 先把每个选中目标 `inspect` 置 Loading，一次 IO 内顺序
-    Inspect 所有选中目标并逐个写回 Ready/Error，任一目标失败不影响其他；无选中目标时不发起 IO。
-    密钥/模型选择只失效各目标预览/请求（`invalidateAgentSyncSelection`），不触发 Inspect；
-    `toggleAgentSyncAgent(agent, selected)` 更新 `view.Agents`、删除未选中目标的 `targets` 与
-    `Overwrite` 条目、失效预览并对当前选中集合重新 Inspect；`reconcileAgentSyncSelection` 额外规范
-    `view.Agents` 升序去重、剔除越界下标并清理 `targets`/`Overwrite`。显式刷新与写入终态的
-    `invalidateAgentSyncTargets` 重置全部目标 Inspect 并在本页补读。离页使各目标 `inspect` 保持 Idle
-    但不取消在途 Apply（`applying`/`saving` 守卫不推进 `opSeq`），回页时重新加载元数据，有 Idle 目标且
-    非 busy 非 applying 时再补发批量 Inspect；已提交的 Apply 离页期间不并发第二次写。用户补录明文
-    的保险库写入（`saving`）完成回调即使在离页后也把可用性缓存翻为 true，回页跳过 Inspect 时在其
-    回调末补发。
-  - **Plan 与 Apply 的逐目标结果**：Plan 一次 IO 内逐目标调用 `Plan`，单目标失败只写该目标 `err`
-    （`ErrAgentConfigChanged` →「配置或选择已变化，请重新生成预览。」，其他 →「预览失败，未写入：…」），
-    其他目标预览照常可用；全部可写目标预览均无差异且无错误时 `notice="预览没有差异，无需写入。"`。
-    `confirmAgentSyncApply` 逐目标清空 `err/skipped/result`（无预览目标保留其 Plan 失败原因），冲突
-    未勾选覆盖者写 `skipped="存在未托管冲突项且未勾选覆盖，本次未写入。"`，其余可写目标收集 revision 与
-    该目标 `overwrite` 后在一次 IO 内顺序 `Apply`。done 逐个写回：成功写 `result`、清该目标 `preview` 与
-    `Overwrite[agent]` 并前插一条 `history`（上限 20）；`ErrAgentConfigChanged` 写「配置或选择已变化，
-    请重新生成预览；本次未写入。」并清该目标预览；其他错误写「写入失败，未自动重试：…」；空 `Path` 写
-    「写入未返回有效结果，请检查预览后由你决定是否重试。」。某个失败不回滚已成功目标、不自动重试，
-    其余继续；`notice` 在有任一目标 `err`/`skipped` 时为「部分 Agent 未写入，详见各 Agent 结果。」，
-    否则为「同步完成。」。结果在各目标块内展示，独立的历史卡片保留。
+- **并发与缓存失效**：页面 IO 是全局单任务——任一写入（`BusyApplying`）、批量 Inspect
+  （`BusyInspecting`）或明文补录（`BusySavingSecret`）进行中，全部行开关禁用（行内错误仍逐行
+  显示），第二个开关动作被行内拒绝（「有写入或检查正在进行，请稍候。」）；已提交的写入不因离页
+  取消。每次 IO 只发起**一次** `runAgentSyncIO`，绑定 `sessionEpoch` 与操作代次
+  `opSeq`；work 只写局部变量、不读 `p.*`/`a.profile`，done 回调经
+  dispatcher 在主线程复核 `opSeq` 与 epoch 后写回。
+  - **Inspect**：`inspectAgentTargets(loadConns)` 先把全部 8 个目标 `inspect` 置 Loading，一次 IO 内按
+    `AgentOrder` 顺序 Inspect 所有目标并逐个写回 Ready/Error，任一目标失败不影响其他；进页与显式
+    刷新时同一批 IO 附带 `conns.Load` 读取连接记录（连接读取失败只写「开关状态读取失败：…」opErr，
+    不影响目标状态）；写入完成后的补读传 `loadConns=false`——内存连接记录已由写入路径推进，
+    `connMut` 代次保证过期读取不会覆盖较新的状态。
+    密钥/模型选择只失效行内反馈（`invalidateAgentSyncSelection`：清行内错误/冲突/结果与覆盖勾选），
+    不触发 Inspect。显式刷新与写入终态的 `invalidateAgentSyncTargets` 重置全部目标 Inspect 并在本页
+    补读（离页则保持 Idle 由回页补读）。离页时写入在途不取消（写可完成并更新内存连接记录）；
+    其余在途 IO（Inspect 等）失效并推进 `opSeq`；回页重新加载元数据，有 Idle 目标且非 busy 时补发
+    批量 Inspect。补录明文的完成回调即使在离页后也把可用性缓存翻为 true，并补发被 busy 跳过的
+    元数据加载与 Inspect。
+  - **开关写入流水线**：`toggleAgentSyncAgent(agent, on)` 前置校验失败只写行内
+    错误、不产生 IO。打开校验连接存储装配、非 busy、selection 有效、≥1 模型、已有冲突须先勾选该行
+    「允许覆盖未托管配置项」；关闭只要求登录态（userID），不校验密钥/模型/明文。
+    通过后一次后台 IO：仅打开时读明文 → `Plan`（打开带选中模型，关闭 `Models=nil`、空明文）→
+    空预览短路（打开视为已接入、关闭视为已无托管项，均不产生写入但仍登记/移除连接记录）→
+    有未托管冲突且未允许覆盖则不写、行内存冲突清单并提示勾选覆盖后重新打开 →
+    `Apply(revision, allowOverwrite)`（关闭恒 false）→ `conns.Save`（打开）/`conns.Remove`（关闭）。
+    Apply 与连接持久化前检查 `ctx.Err()`：会话失效时不写配置、也不把死会话的连接记录写进机器级
+    `agent-sync.json`。错误全部行内化：plan/apply 失败「写入失败，未自动重试：…」（含
+    `ErrAgentConfigChanged` 原文）、持久化失败「配置已写入，但开关状态保存失败：…」/
+    「托管项已移除，但连接记录删除失败：…」；成功写 `result`（计数、路径、备份路径）、清该行
+    覆盖勾选并推进内存连接记录。写入期间 B4 交接仍可换密钥，但不动在途写。
 
 自动化测试只用 `t.TempDir()` 作为 home/stateDir（app 测试用 `portstest` 桩），不得读写
 真实 `~/.jushu`、`~/.workbuddy`、`~/.codex`；live 真实 home 端到端验证需单独人工批准。详见

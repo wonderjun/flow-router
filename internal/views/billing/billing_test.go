@@ -25,15 +25,17 @@ func TestBuildPureProjectionAndStableControls(t *testing.T) {
 			Items: []domainbilling.UsageRecord{{
 				RequestID: "r1", ModelName: "测试模型", RequestAt: now, ServiceType: domainbilling.ServiceTypeLLM,
 				Source: domainbilling.SourceFlowClient, Status: domainbilling.UsageStatusSuccess, CreditsTotal: "347.5823", BilledCredits: "123456.78",
+				LatencyMs: 1500, Stream: true, PlatformGroupName: "主力分组",
+				InputTokens: 373000, OutputTokens: 70, CacheReadTokens: 20, CacheWriteTokens: 10,
 			}},
 			Total: 21, CurrentPage: 1, PageSize: 20,
 		},
-		Summary:    domainbilling.UsageSummary{RequestCount: 1, TotalBilledCredits: 123456.78},
-		Scope:      "当前页统计：仅统计本页记录，不是整个日期范围的总计",
+		Summary:    domainbilling.UsageSummary{RequestCount: 21, FailedCount: 2, TotalBilledCredits: 123456.78, TotalCredits: 456.5, TotalInputTokens: 373000, TotalOutputTokens: 70, TotalCacheReadTokens: 20, TotalCacheWriteTokens: 10, TotalTokens: 373100},
+		Scope:      "完整日期范围统计：已读取 21 条记录。",
 		RangeStart: time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
 		RangeEnd:   now,
 	}}
-	tt := ui.NewTester(func(c *ui.Context) { Build(c, model, &state, actions, time.UTC) }, 960, 640)
+	tt := ui.NewTester(func(c *ui.Context) { Build(c, model, &state, actions, now, time.UTC) }, 960, 640)
 	tt.Frame()
 	tt.Frame()
 	if submits != 0 || retries != 0 || prevs != 0 || nexts != 0 {
@@ -43,12 +45,23 @@ func TestBuildPureProjectionAndStableControls(t *testing.T) {
 	if !state.Start.Equal(wantEnd.AddDate(0, 0, -13)) || !state.End.Equal(wantEnd) || state.Service != ServiceAll || state.Source != SourceAll {
 		t.Fatalf("stateful date/select values changed across frames: %+v", state)
 	}
+	if state.RangeOpen {
+		t.Fatal("日期范围弹层不应随渲染帧打开")
+	}
 	for _, text := range []string{
-		"查询条件", "用量记录", "测试模型", "当前页统计", "上一页", "下一页",
-		"347.5823", "123456.78",
+		"查询条件", "用量记录", "测试模型", "完整日期范围统计", "上一页", "下一页",
+		"347.5823", "123456.78", "日期范围", "分组", "输入 Token", "输出 Token",
+		"缓存读", "缓存写", "延迟", "总请求数", "总 Token", "消耗积分", "缓存命中率",
+		"373,000", "1,500 ms · 流式", "主力分组",
 	} {
 		if !tt.HasText(text) {
 			t.Fatalf("missing %q: %q", text, tt.Texts())
+		}
+	}
+	// 卡片不渲染提示文字行：口径说明只存在于 Tooltip。
+	for _, hidden := range []string{"失败 2 条", "缓存读 Token ÷", "按实扣积分合计"} {
+		if tt.HasText(hidden) {
+			t.Fatalf("提示文字泄漏到卡片文本行: %q", hidden)
 		}
 	}
 	_ = tt.Click("查询")

@@ -40,14 +40,13 @@ func buildStatus(c *ui.Context, model Model, actions Actions) {
 }
 
 func buildContent(c *ui.Context, data Data, state *State, actions Actions, now time.Time, loc *time.Location) {
-	buildMemberAndStats(c, data, now, loc)
+	buildMemberAndStats(c, data, actions, now, loc)
 	buildCreditsChart(c, data)
 	buildShortcuts(c, actions)
-	buildRecent(c, data.Recent, &state.Recent, actions, loc)
 	buildGrants(c, data.Grants, &state.Grants, loc)
 }
 
-func buildMemberAndStats(c *ui.Context, data Data, now time.Time, loc *time.Location) {
+func buildMemberAndStats(c *ui.Context, data Data, actions Actions, now time.Time, loc *time.Location) {
 	t := c.Theme()
 	name, detail, tone := membership(data, now, loc)
 	ui.Row(c).FillWidth().Wrap().Gap(12).Children(func() {
@@ -66,6 +65,25 @@ func buildMemberAndStats(c *ui.Context, data Data, now time.Time, loc *time.Loca
 
 	used := numeric(data.Credits.UsedCredits)
 	total := numeric(data.Credits.TotalCredits)
+	trial := member.TrialState(member.EntitlementInput{IsAuthenticated: true, Entitlement: &data.Entitlement, Balance: data.Balance}, now) == member.TrialActive
+	if data.Subscription == nil && total <= 0 && !trial {
+		// 没有订阅（也没有体验额度）时「周期额度」不适用：说明按余额扣费并
+		// 引导去订阅，而不是显示「已用 0 / 总额度 0 积分 · 0%」。
+		kit.Card(c, func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					kit.SectionTitle(c, "当前无订阅")
+					ui.Text(c, "请求直接从可用积分余额扣减；订阅后每周期发放固定额度。").FontSize(13).TextColor(t.TextMuted)
+				})
+				ui.Button(c, "查看订阅方案").OnClick(func() {
+					if actions.OpenSubscription != nil {
+						actions.OpenSubscription()
+					}
+				})
+			})
+		})
+		return
+	}
 	percent := 0.0
 	if total > 0 {
 		percent = used / total * 100

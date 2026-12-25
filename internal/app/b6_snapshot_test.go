@@ -12,7 +12,7 @@ import (
 	"flow-router/internal/ports"
 )
 
-// TestB6Snapshots 生成深浅色、默认/最小窗口、选中、预览、结果与失败快照。
+// TestB6Snapshots 生成深浅色、默认/最小窗口、选中、冲突阻断、写入结果与失败快照。
 // FLOW_ROUTER_SNAPSHOTS_DIR 未设置时跳过；只使用内存端口替身。
 func TestB6Snapshots(t *testing.T) {
 	dir := os.Getenv("FLOW_ROUTER_SNAPSHOTS_DIR")
@@ -37,59 +37,62 @@ func TestB6Snapshots(t *testing.T) {
 		h.tt.Frame()
 		assertB6ShellLayout(t, h.tt, 960, 640)
 		writeB3Snapshot(t, h.tt, prefix+"-960x640-selected.png")
-		for i := 0; i < 6; i++ {
+		// 最小窗口必须能滚动到最后一行开关。
+		for i := 0; i < 8; i++ {
 			h.tt.Scroll(850, 480, 0, 520)
 			h.tt.Frame()
 		}
-		button, ok := h.tt.AccessByRole(ui.RoleButton, "确认写入…")
-		if !ok || button.Bounds.Y < 0 || button.Bounds.Y+button.Bounds.H > 640 || h.a.agentSyncPage.view.Scroll.Y <= 0 {
-			t.Fatalf("minimum B6 page cannot reach actions: button=%+v scroll=%+v", button, h.a.agentSyncPage.view.Scroll)
+		sw, ok := h.tt.AccessByRole(ui.RoleSwitch, "ZCode")
+		if !ok || sw.Bounds.Y+sw.Bounds.H < 0 || sw.Bounds.Y > 640 || h.a.agentSyncPage.view.Scroll.Y <= 0 {
+			t.Fatalf("minimum B6 page cannot reach last row switch: switch=%+v scroll=%+v", sw, h.a.agentSyncPage.view.Scroll)
 		}
 		writeB3Snapshot(t, h.tt, prefix+"-960x640-bottom.png")
 
 		h.tt.SetSize(1200, 780)
 		h.target.InspectFunc = b6SnapshotInspect(true)
-		h.a.toggleAgentSyncAgent(1, true)
-		h.a.toggleAgentSyncAgent(0, false)
-		h.runAll()
 		h.target.PlanFunc = b6SnapshotPlan
-		b6Plan(t, h)
-		h.a.setAgentSyncOverwrite(1, true)
-		h.tt.Frame()
-		b6ScrollTextIntoView(t, h, "冲突项（默认保留）：foreign-model-id")
-		writeB3Snapshot(t, h.tt, prefix+"-1200x780-preview.png")
-
 		h.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
 			return ports.AgentSyncResult{Path: "/demo/agent-home/.workbuddy/models.json", BackupPath: "/demo/agent-home/.workbuddy/models.json.bak", Added: 1, Updated: 1, Removed: 1}, nil
 		}
-		h.a.askAgentSyncApply()
-		h.a.confirmAgentSyncApply()
+		h.a.refreshAgentSync()
+		h.runAll()
+		// 第一次打开 WorkBuddy：存在未托管冲突且未勾选覆盖，写入被阻断在行内。
+		h.a.toggleAgentSyncAgent(1, true)
 		h.runAll()
 		h.tt.Frame()
-		b6ScrollTextIntoView(t, h, "已写入 · 新增 1 · 更新 1 · 删除 1")
-		h.tt.Scroll(850, 480, 0, 110)
+		if !h.tt.HasText("冲突项（默认保留）：foreign-model-id") {
+			t.Fatalf("conflict block snapshot precondition missing: %q", h.tt.Texts())
+		}
+		b6ScrollTextIntoView(t, h, "冲突项（默认保留）：foreign-model-id")
+		writeB3Snapshot(t, h.tt, prefix+"-1200x780-conflicts.png")
+
+		// 勾选允许覆盖后重新打开同一开关：同流水线写入并登记连接。
+		h.a.setAgentSyncOverwrite(1, true)
+		h.a.toggleAgentSyncAgent(1, true)
+		h.runAll()
 		h.tt.Frame()
+		if _, ok := h.a.agentSyncPage.connections[ports.AgentWorkbuddy]; !ok {
+			t.Fatal("overwrite re-toggle did not register WorkBuddy connection")
+		}
+		b6ScrollTextIntoView(t, h, "已写入 · 新增 1 · 更新 1 · 删除 1")
 		writeB3Snapshot(t, h.tt, prefix+"-1200x780-result.png")
 
 		failed := newB6SnapshotHarness(t, dark, 1200, 780)
 		b6Choose(t, failed, "key-1", "chat-g1")
 		failed.target.InspectFunc = b6SnapshotInspect(true)
-		failed.a.toggleAgentSyncAgent(1, true)
-		failed.a.toggleAgentSyncAgent(0, false)
-		failed.runAll()
-		failed.target.PlanFunc = h.target.PlanFunc
+		failed.target.PlanFunc = b6SnapshotPlan
 		failed.target.ApplyFunc = func(context.Context, ports.AgentSyncRequest, string, bool) (ports.AgentSyncResult, error) {
 			return ports.AgentSyncResult{}, errors.New("演示原子写失败")
 		}
-		b6Plan(t, failed)
+		failed.a.refreshAgentSync()
+		failed.runAll()
+		failed.a.toggleAgentSyncAgent(1, true)
+		failed.runAll()
 		failed.a.setAgentSyncOverwrite(1, true)
-		failed.a.askAgentSyncApply()
-		failed.a.confirmAgentSyncApply()
+		failed.a.toggleAgentSyncAgent(1, true)
 		failed.runAll()
 		failed.tt.Frame()
 		b6ScrollTextIntoView(t, failed, "写入失败，未自动重试：演示原子写失败")
-		failed.tt.Scroll(850, 480, 0, 80)
-		failed.tt.Frame()
 		writeB3Snapshot(t, failed.tt, prefix+"-1200x780-failure.png")
 	}
 }

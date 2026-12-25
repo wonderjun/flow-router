@@ -32,6 +32,8 @@ const (
 	codeCredentialMismatch = 1002 // 用户名或密码错误
 	codeSendCooldown       = 1003 // 验证码发送冷却中
 	codeNotFound           = 1004 // 资源不存在
+	codeOrderNotPayable    = 3036 // 订单不可支付
+	codeRechargeAmount     = 3037 // 充值金额非法，最低 10 元
 )
 
 // Gateway 内存演示网关，实现 ports.Gateway。
@@ -44,6 +46,7 @@ type Gateway struct {
 	access     map[string]string   // accessToken → userName
 	refresh    map[string]*refreshRow
 	sendCodeAt map[string]time.Time // 归一化邮箱 → 上次发送验证码时刻
+	orders     map[string]*orderRow
 
 	plans  []billing.Plan
 	packs  []billing.Pack
@@ -105,6 +108,7 @@ func New(opts ...Options) *Gateway {
 		access:     map[string]string{},
 		refresh:    map[string]*refreshRow{},
 		sendCodeAt: map[string]time.Time{},
+		orders:     map[string]*orderRow{},
 	}
 	g.seed(g.now())
 	return g

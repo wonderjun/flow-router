@@ -115,12 +115,11 @@ func TestB6RenderProjectionNeverReadsVault(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		h.tt.Frame()
 		m := h.a.agentSyncModel()
-		if m.RequestHint != checkingHint || m.RequestValid || m.CanPlan {
+		if m.RequestHint != checkingHint || m.RequestValid {
 			t.Fatalf("unknown secret availability must gate render projection: hint=%q valid=%v", m.RequestHint, m.RequestValid)
 		}
-		reqs, _, ok := b6BuildRequests(h.a, true)
-		if ok || reqs[0].APIKey != "" {
-			t.Fatal("buildAgentSyncSelection/buildAgentSyncRequests returned invalid state or plaintext")
+		if _, _, ok := h.a.buildAgentSyncSelection(true); ok {
+			t.Fatal("buildAgentSyncSelection returned valid state while secret unchecked")
 		}
 	}
 	// 非 force 的重复探测触发在在途期间必须去重。
@@ -143,19 +142,18 @@ func TestB6RenderProjectionNeverReadsVault(t *testing.T) {
 		t.Fatal("probe result not published to main-thread cache")
 	}
 	m := h.a.agentSyncModel()
-	if !m.RequestValid || !m.CanPlan {
-		t.Fatalf("probed available secret did not enable planning: valid=%v canPlan=%v hint=%q", m.RequestValid, m.CanPlan, m.RequestHint)
+	if !m.RequestValid {
+		t.Fatalf("probed available secret did not validate selection: valid=%v hint=%q", m.RequestValid, m.RequestHint)
 	}
-	reqs, _, ok := b6BuildRequests(h.a, true)
-	if !ok || reqs[0].APIKey != "" {
-		t.Fatal("two-layer requests must be valid via cache and carry empty APIKey")
+	if sel, _, ok := h.a.buildAgentSyncSelection(true); !ok || sel.keyID != "key-1" {
+		t.Fatal("selection must validate via availability cache")
 	}
 
 	before := pv.count()
 	for i := 0; i < 20; i++ {
 		h.tt.Frame()
 		_ = h.a.agentSyncModel()
-		_, _, _ = b6BuildRequests(h.a, true)
+		_, _, _ = h.a.buildAgentSyncSelection(true)
 	}
 	if pv.count() != before {
 		t.Fatalf("render path read vault: gets delta=%d", pv.count()-before)
@@ -259,84 +257,100 @@ func TestB6ActionPathsInjectPlaintextInBackgroundAndHandleFailure(t *testing.T) 
 		return ports.AgentSyncResult{Path: "/demo/agent-home/.jushu/models.json", Added: 1}, nil
 	}
 
+	p := &h.a.agentSyncPage
 	getsBefore := pv.count()
-	h.a.planAgentSync()
+	h.a.toggleAgentSyncAgent(0, true)
 	if pv.count() != getsBefore || plans != 0 {
-		t.Fatal("Plan vault read or port Plan ran synchronously on action caller thread")
+		t.Fatal("toggle vault read or port Plan ran synchronously on action caller thread")
 	}
-	if h.a.agentSyncPage.targets[0].request.APIKey != "" || h.a.agentSyncPage.busy != "planning" {
-		t.Fatal("t.request must stay non-plaintext during background Plan")
+	if p.busy != agentsync.BusyApplying || p.write == nil {
+		t.Fatalf("toggle must start one background write: busy=%q write=%v", p.busy, p.write != nil)
 	}
 	drainB6Jobs(t, h, &jobs)
-	if pv.count() != getsBefore+1 || plans != 1 || plannedReq.APIKey != b6VaultKey1Secret {
-		t.Fatal("background Plan did not read vault once and inject APIKey into adapter request")
+	// 一次开关流水线只读取一次明文，同一闭包内 Plan 与 Apply 注入同一值。
+	if pv.count() != getsBefore+1 || plans != 1 || applies != 1 || plannedReq.APIKey != b6VaultKey1Secret || appliedReq.APIKey != b6VaultKey1Secret {
+		t.Fatalf("background pipeline injection wrong: gets=%d want %d plans=%d applies=%d", pv.count(), getsBefore+1, plans, applies)
 	}
-	if h.a.agentSyncPage.targets[0].request.APIKey != "" || h.a.agentSyncPage.targets[0].preview == nil || !h.a.agentSyncCanApply() {
-		t.Fatal("t.request stored plaintext or non-plaintext equality check failed")
+	if _, ok := p.connections[ports.AgentJushu]; !ok {
+		t.Fatal("successful toggle on must register connection")
 	}
 	assertNoB6Plaintext(t, h)
 
-	// Apply 动作在后台重新读取最新 vault 明文（即使明文已轮换，也注入最新值交给适配器校验 revision）。
+	// 明文轮换后重新打开开关：新的后台读取必须拿到最新值注入适配器。
+	h.a.toggleAgentSyncAgent(0, false) // 先断开（同一流水线，Models=nil）。
+	drainB6Jobs(t, h, &jobs)
+	if _, ok := p.connections[ports.AgentJushu]; ok {
+		t.Fatal("toggle off must remove connection record")
+	}
 	pv.set("key-1", b6VaultKey2Secret, nil)
 	getsBefore = pv.count()
-	h.a.askAgentSyncApply()
-	h.a.confirmAgentSyncApply()
-	if pv.count() != getsBefore || applies != 0 || !h.a.agentSyncPage.applying {
-		t.Fatal("Apply vault read or adapter Apply ran synchronously on caller thread")
-	}
+	h.a.toggleAgentSyncAgent(0, true)
 	drainB6Jobs(t, h, &jobs)
-	if pv.count() != getsBefore+1 || applies != 1 || appliedReq.APIKey != b6VaultKey2Secret {
-		t.Fatal("background Apply did not inject fresh vault plaintext into adapter Apply")
-	}
-	if len(h.a.agentSyncPage.history) != 1 || h.a.agentSyncPage.history[0].Agent != "jushu" {
-		t.Fatal("history missing or wrong agent")
+	if pv.count() != getsBefore+1 || appliedReq.APIKey != b6VaultKey2Secret {
+		t.Fatal("rotated plaintext was not re-read and injected into adapter Apply")
 	}
 	assertNoB6Plaintext(t, h)
 
-	// 缓存仍 true 时动作路径读取失败：不调用适配器，opErr 用安全中文提示且不泄漏原始错误或明文。
-	h.a.planAgentSync()
+	// 关闭不读 vault：先断开（无 vault 读取），再在明文读取失败的vault 状态下验证打开路径。
+	h.a.toggleAgentSyncAgent(0, false)
+	getsAfterOff := pv.count()
 	drainB6Jobs(t, h, &jobs)
-	if h.a.agentSyncPage.targets[0].preview == nil {
-		t.Fatal("re-plan before failure cases did not produce preview")
+	if pv.count() != getsAfterOff {
+		t.Fatal("toggle off must not read the vault")
 	}
-	h.a.askAgentSyncApply()
+	if _, ok := p.connections[ports.AgentJushu]; ok {
+		t.Fatal("toggle off must remove connection record")
+	}
+
+	// 缓存仍 true 时权威读取失败：不调用适配器，行内错误用安全中文提示且不泄漏原始错误或明文。
 	secretErr := errors.New("keychain backend down " + b6VaultKey2Secret)
 	pv.set("key-1", b6VaultKey2Secret, secretErr)
+	plansBefore, appliesBefore := plans, applies
 	getsBefore = pv.count()
-	h.a.confirmAgentSyncApply()
+	h.a.toggleAgentSyncAgent(0, true)
 	if pv.count() != getsBefore {
-		t.Fatal("Apply secret lookup ran on caller thread")
+		t.Fatal("toggle secret lookup ran on caller thread")
 	}
 	drainB6Jobs(t, h, &jobs)
-	if applies != 1 {
-		t.Fatal("Apply port was called despite vault read failure")
+	if plans != plansBefore || applies != appliesBefore {
+		t.Fatal("ports were called despite vault read failure")
 	}
-	if h.a.agentSyncPage.opErr != agentSyncUnreadableSecretHint || strings.Contains(h.a.agentSyncPage.opErr, b6VaultKey2Secret) {
-		t.Fatalf("Apply vault failure opErr wrong: %q", h.a.agentSyncPage.opErr)
+	rowErr := p.targets[0].err
+	if rowErr != agentSyncUnreadableSecretHint || strings.Contains(rowErr, b6VaultKey2Secret) {
+		t.Fatalf("toggle vault failure row err wrong: %q", rowErr)
 	}
-	if h.a.agentSyncPage.secretAvail["key-1"] || h.a.agentSyncModel().RequestHint != agentSyncMissingSecretHint {
+	if p.secretAvail["key-1"] || h.a.agentSyncModel().RequestHint != agentSyncMissingSecretHint {
 		t.Fatal("failed authoritative vault read did not update availability cache false")
 	}
 	assertNoB6Plaintext(t, h)
 
-	// Plan 动作遇 ErrNoKeySecret 时不调用 Plan 端口并给出固定缺失提示。
+	// 权威读取遇 ErrNoKeySecret 时不调用端口并给出固定缺失提示。
 	pv.set("key-1", b6VaultKey1Secret, nil)
 	h.a.probeAgentSyncSecret("key-1", true)
 	drainB6Jobs(t, h, &jobs)
+	if !p.secretAvail["key-1"] {
+		t.Fatal("re-probe did not restore availability cache")
+	}
 	pv.set("key-1", b6VaultKey1Secret, ports.ErrNoKeySecret)
-	beforePlans := plans
-	h.a.planAgentSync()
+	plansBefore, appliesBefore = plans, applies
+	p.targets[0].err = ""
+	h.a.toggleAgentSyncAgent(0, true)
 	drainB6Jobs(t, h, &jobs)
-	if plans != beforePlans || h.a.agentSyncPage.opErr != agentSyncMissingSecretHint || h.a.agentSyncPage.targets[0].preview != nil {
-		t.Fatalf("Plan ErrNoKeySecret did not fail before port Plan with exact hint: plans=%d opErr=%q", plans, h.a.agentSyncPage.opErr)
+	if plans != plansBefore || applies != appliesBefore || p.targets[0].err != agentSyncMissingSecretHint {
+		t.Fatalf("toggle ErrNoKeySecret did not fail before ports with exact hint: plans=%d applies=%d err=%q", plans, applies, p.targets[0].err)
 	}
 
-	// keyVault 为 nil 时动作路径同样拒绝且不调用端口。
-	h.a.keyVault = nil
-	h.a.planAgentSync()
+	// keyVault 为 nil 时前置校验直接在行内拒绝，不产生任何 IO。
+	// 用未接入的 agent 1 避免重叠点击守卫；agent 0 此刻未接入。
+	pv.set("key-1", b6VaultKey1Secret, nil)
+	h.a.probeAgentSyncSecret("key-1", true)
 	drainB6Jobs(t, h, &jobs)
-	if plans != beforePlans || h.a.agentSyncPage.opErr != agentSyncMissingSecretHint {
-		t.Fatal("nil keyVault action path did not fail cleanly")
+	h.a.keyVault = nil
+	jobsBefore := len(jobs.jobs)
+	h.a.toggleAgentSyncAgent(1, true)
+	drainB6Jobs(t, h, &jobs)
+	if len(jobs.jobs) != jobsBefore || plans != plansBefore || p.targets[1].err != agentSyncMissingSecretHint {
+		t.Fatalf("nil keyVault toggle did not fail in preflight: jobs=%d plans=%d err=%q", len(jobs.jobs), plans, p.targets[1].err)
 	}
 	assertNoB6Plaintext(t, h)
 }
@@ -388,8 +402,8 @@ func TestB6SaveAgentSyncSecretBackfillUnlocksSync(t *testing.T) {
 		t.Fatalf("vault missing backfilled plaintext: got=%q err=%v", got, err)
 	}
 	m = h.a.agentSyncModel()
-	if m.SecretMissing || !m.RequestValid || m.OperationErr != "" || !m.CanPlan {
-		t.Fatalf("backfilled secret did not unlock sync: secretMissing=%v valid=%v canPlan=%v opErr=%q", m.SecretMissing, m.RequestValid, m.CanPlan, m.OperationErr)
+	if m.SecretMissing || !m.RequestValid || m.OperationErr != "" {
+		t.Fatalf("backfilled secret did not unlock sync: secretMissing=%v valid=%v opErr=%q", m.SecretMissing, m.RequestValid, m.OperationErr)
 	}
 	if h.a.agentSyncActions().SaveSecret == nil {
 		t.Fatal("agentSyncActions missing SaveSecret wiring")
@@ -399,7 +413,6 @@ func TestB6SaveAgentSyncSecretBackfillUnlocksSync(t *testing.T) {
 		"Model":      fmt.Sprint(m),
 		"opErr":      p.opErr,
 		"notice":     p.notice,
-		"history":    fmt.Sprint(p.history),
 		"UI texts":   strings.Join(h.tt.Texts(), " "),
 	} {
 		if strings.Contains(surface, secret) {
@@ -504,8 +517,8 @@ func TestB6SaveAgentSyncSecretSurvivesLeaveAndReturn(t *testing.T) {
 	}
 	h.a.toggleAgentSyncModel("chat-g1", true)
 	m := h.a.agentSyncModel()
-	if m.SecretMissing || !m.RequestValid || !m.CanPlan {
-		t.Fatalf("returning page must see backfilled secret: secretMissing=%v valid=%v canPlan=%v", m.SecretMissing, m.RequestValid, m.CanPlan)
+	if m.SecretMissing || !m.RequestValid {
+		t.Fatalf("returning page must see backfilled secret: secretMissing=%v valid=%v", m.SecretMissing, m.RequestValid)
 	}
 }
 
@@ -526,12 +539,12 @@ func TestB6SaveAgentSyncSecretGuardsOffRouteAndBusy(t *testing.T) {
 	t.Run("busy", func(t *testing.T) {
 		h, pv, jobs := startB6MissingKey1(t)
 		secret := "fk-demo-busy-plain-123"
-		h.a.agentSyncPage.busy = agentsync.BusyPlanning
+		h.a.agentSyncPage.busy = agentsync.BusyApplying
 		h.a.saveAgentSyncSecret(secret)
 		if _, err := pv.Get(context.Background(), "key-1"); !errors.Is(err, ports.ErrNoKeySecret) {
 			t.Fatalf("busy save wrote vault: err=%v", err)
 		}
-		if len(jobs.jobs) != 0 || h.a.agentSyncPage.busy != agentsync.BusyPlanning {
+		if len(jobs.jobs) != 0 || h.a.agentSyncPage.busy != agentsync.BusyApplying {
 			t.Fatalf("busy save disturbed in-flight IO: jobs=%d busy=%q", len(jobs.jobs), h.a.agentSyncPage.busy)
 		}
 	})

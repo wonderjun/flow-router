@@ -37,12 +37,19 @@ func TestB4LateCreateAfterSamePageReturnRefreshesMetadataWithoutSecret(t *testin
 	if creates != 1 || h.a.apiKeyPage.routeSeq != oldRouteSeq || h.a.apiKeyPage.plaintext != "" || h.a.apiKeyPage.view.SecretOpen {
 		t.Fatalf("late same-page create revived transient output: creates=%d state=%+v", creates, h.a.apiKeyPage)
 	}
-	if len(jobs.jobs) != 1 || h.a.apiKeyPage.dirty {
+	// 同页完成直接排元数据刷新（不依赖 dirty）；经由总览的往返现在还会排一个
+	// 总览刷新任务，跑完全部排队任务后再核对列表只刷新了一次。
+	if len(jobs.jobs) < 1 || h.a.apiKeyPage.dirty {
 		t.Fatalf("same-page completion did not schedule metadata refresh: jobs=%d dirty=%v", len(jobs.jobs), h.a.apiKeyPage.dirty)
 	}
-	jobs.runNext(t)
-	h.disp.RunAll()
+	for i := 0; i < 10 && len(jobs.jobs) > 0; i++ {
+		jobs.runNext(t)
+		h.disp.RunAll()
+	}
 	h.tt.Frame()
+	if len(jobs.jobs) != 0 {
+		t.Fatalf("drain left queued jobs: %d", len(jobs.jobs))
+	}
 	if lists != 1 || !h.tt.HasText("生产密钥") || b4SecretVisible(h) {
 		t.Fatalf("same-page metadata did not refresh without another navigation: lists=%d texts=%q", lists, h.tt.Texts())
 	}

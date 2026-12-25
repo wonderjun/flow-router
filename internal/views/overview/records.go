@@ -1,8 +1,6 @@
 package overview
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -10,48 +8,6 @@ import (
 	"flow-router/internal/domain/billing"
 	"flow-router/internal/views/kit"
 )
-
-func buildRecent(c *ui.Context, records []billing.UsageRecord, state *ui.ListState, actions Actions, loc *time.Location) {
-	t := c.Theme()
-	kit.Card(c, func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				kit.SectionTitle(c, "最近请求")
-			})
-			if len(records) > 0 {
-				ui.Button(c, "全部账单").OnClick(func() {
-					if actions.OpenBilling != nil {
-						actions.OpenBilling()
-					}
-				})
-			}
-		})
-		if len(records) == 0 {
-			kit.EmptyState(c, "暂无请求", "近 14 个本地自然日没有用量记录")
-			return
-		}
-		state.Key = func(i int) any { return records[i].RequestID }
-		state.Label = func(i int) string { return records[i].RequestID }
-		ui.List(c, state, len(records), func(i int) {
-			r := records[i]
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Padding(8, 10).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, modelName(r)).FontSize(13).Bold().SingleLine()
-						kit.Badge(c, statusLabel(r.Status), statusTone(r.Status))
-					})
-					ui.Text(c, fmt.Sprintf("%s · %s · %s", billing.FormatRequestAtTime(r.RequestAt, loc), billing.ServiceTypeLabel(r.ServiceType), billing.SourceLabel(r.Source))).
-						FontSize(12).TextColor(t.TextMuted).SingleLine()
-				})
-				ui.Column(c).AlignItems(ui.End).Gap(3).Children(func() {
-					ui.Text(c, "实扣 "+creditText(r.BilledCredits)).FontSize(12).Bold()
-					ui.Text(c, fmt.Sprintf("用量 %s · %d 词元", creditText(r.CreditsTotal), usageTokens(r))).
-						FontSize(12).TextColor(t.TextMuted).SingleLine()
-				})
-			})
-		}).FillWidth().Height(kit.DataAreaHeight(c, 140, 300, 0.26)).ItemKey(state.Key)
-	})
-}
 
 func buildGrants(c *ui.Context, grants []billing.Grant, state *ui.ListState, loc *time.Location) {
 	t := c.Theme()
@@ -80,42 +36,16 @@ func buildGrants(c *ui.Context, grants []billing.Grant, state *ui.ListState, loc
 	})
 }
 
-func modelName(r billing.UsageRecord) string {
-	if strings.TrimSpace(r.ModelName) != "" {
-		return r.ModelName
-	}
-	if r.ModelID != "" {
-		return r.ModelID
-	}
-	return r.ModelKey
-}
-
-func statusLabel(status string) string {
-	if status == billing.UsageStatusFailed {
-		return "失败"
-	}
-	return "成功"
-}
-
-func statusTone(status string) kit.Tone {
-	if status == billing.UsageStatusFailed {
-		return kit.ToneDanger
-	}
-	return kit.ToneSuccess
-}
-
-func usageTokens(r billing.UsageRecord) int64 {
-	return r.InputTokens + r.OutputTokens + r.CacheReadTokens + r.CacheWriteTokens
-}
-
+// grantSource 积分批次来源的中文标签；网关 sourceType 取值固定，
+// 未知值原样返回，空串退化为「积分批次」。
 func grantSource(source string) string {
 	labels := map[string]string{
-		"register":           "注册赠送",
-		"subscription_cycle": "订阅周期赠送",
-		"pack_purchase":      "加油包",
-		"promotion":          "活动赠送",
-		"admin_grant":        "管理员赠送",
-		"referral":           "推荐奖励",
+		"subscription": "订阅发放",
+		"purchase":     "加油包",
+		"gift":         "赠送",
+		"register":     "注册赠送",
+		"refund":       "退款冲正",
+		"overdraft":    "透支承接",
 	}
 	if label := labels[source]; label != "" {
 		return label

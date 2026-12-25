@@ -14,15 +14,33 @@ import (
 	"flow-router/internal/views/kit"
 )
 
-var agentOptions = func() []string {
-	out := make([]string, 0, len(ports.AgentOrder))
-	for _, kind := range ports.AgentOrder {
-		out = append(out, string(kind))
-	}
-	return out
-}()
+// agentDisplay 是行内展示口径（图标 + 中文显示名）的单点定义，下标即
+// ports.AgentOrder 下标。jushu 与 zcode 没有品牌图标，用 Monogram 首字母。
+type agentDisplay struct {
+	name   string
+	brand  *ui.SVG
+	letter string // brand 为空时的 Monogram 首字母
+}
 
-// Build 构建原生简体中文 Agent 同步页。所有 IO 状态均由 app 层投影。
+var agentDisplays = []agentDisplay{
+	{name: "Jushu 聚数", letter: "聚"},
+	{name: "WorkBuddy", brand: kit.BrandWorkBuddy},
+	{name: "Codex", brand: kit.BrandOpenAI},
+	{name: "Kimi Code", brand: kit.BrandKimi},
+	{name: "OpenCode", brand: kit.BrandOpenCode},
+	{name: "MiniMax Code", brand: kit.BrandMiniMax},
+	{name: "Qoder", brand: kit.BrandQoder},
+	{name: "ZCode", letter: "Z"},
+}
+
+func displayOf(agent int) agentDisplay {
+	if agent < 0 || agent >= len(agentDisplays) {
+		return agentDisplay{name: "Agent " + strconv.Itoa(agent), letter: "?"}
+	}
+	return agentDisplays[agent]
+}
+
+// Build 构建原生简体中文 Agent 同步页。所有 IO 状态与开关状态均由 app 层投影。
 func Build(c *ui.Context, model Model, state *State, actions Actions) {
 	ui.Scroll(c.Key("agent-sync-scroll")).Fill().MinWidth(0).TrackScroll(&state.Scroll).Children(func() {
 		ui.Column(c).FillWidth().MinWidth(0).Gap(16).Children(func() {
@@ -30,7 +48,16 @@ func Build(c *ui.Context, model Model, state *State, actions Actions) {
 				kit.RefreshButton(c, "刷新目录", model.Busy != BusyNone, actions.Refresh)
 			})
 			if model.DataErr != nil {
-				kit.Alert(c, kit.ToneDanger, "密钥或模型目录加载失败："+ports.ErrorMessage(model.DataErr), nil)
+				kit.ToastOnChange(c, "agentsync-data-err", "密钥或模型目录加载失败："+ports.ErrorMessage(model.DataErr), true, "", nil)
+			}
+			if model.OperationErr != "" {
+				kit.ToastOnChange(c, "agentsync-op-err", model.OperationErr, true, "", nil)
+			}
+			if model.Notice != "" {
+				kit.ToastOnChange(c, "agentsync-notice", model.Notice, false, "", nil)
+			}
+			if !model.Wired {
+				kit.Alert(c, kit.ToneWarning, "开关状态存储未装配，无法接入 Agent。", nil)
 			}
 			if model.DataLoading && !model.DataReady {
 				kit.Card(c, func() { kit.LoadingState(c, "正在加载当前账号的密钥元数据与模型目录…") })
@@ -39,21 +66,17 @@ func Build(c *ui.Context, model Model, state *State, actions Actions) {
 			}
 			if model.DataReady || len(model.Keys) > 0 || len(model.Models) > 0 {
 				buildSelection(c, model, state, actions)
-				buildTarget(c, model, state, actions)
-				buildPreview(c, model, state, actions)
 			}
-			buildHistory(c, model)
+			buildAgentList(c, model, actions)
 		})
 	})
-	buildConfirm(c, model, state, actions)
-	buildPreviewModal(c, model, state, actions)
 }
 
 func buildSelection(c *ui.Context, model Model, state *State, actions Actions) {
 	t := c.Theme()
 	disabled := model.Busy != BusyNone || !model.DataReady
 	kit.Card(c, func() {
-		kit.SectionTitle(c, "1. 选择密钥与模型")
+		kit.SectionTitle(c, "API Key 与模型")
 		ui.Field(c, "API Key", func() {
 			labels := keyDisplayLabels(model.Keys)
 			options := make([]string, 0, len(model.Keys))
@@ -77,6 +100,11 @@ func buildSelection(c *ui.Context, model Model, state *State, actions Actions) {
 		if model.Key != nil {
 			ui.Text(c, "当前密钥："+model.Key.Name).FontSize(12).Bold()
 			kit.Note(c, "前缀："+model.Key.KeyPrefix+"；授权分组："+groupNames(model.Key.PlatformGroupIDs, model.Models))
+		}
+		if model.SecretMissing {
+			buildSecretBackfill(c, model, actions)
+		} else if model.RequestHint != "" {
+			ui.Text(c, model.RequestHint).FontSize(12).TextColor(t.Warning)
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			kit.SectionTitle(c, "OpenAI Chat Completions 模型")
@@ -102,12 +130,9 @@ func buildSelection(c *ui.Context, model Model, state *State, actions Actions) {
 			}).Label("可同步模型目录").FillWidth().Height(height).ItemKey(state.Models.Key)
 		}
 		if len(state.ModelIDs) == 0 && model.DataReady {
-			anyExists := slices.ContainsFunc(model.Targets, func(tg Target) bool { return tg.Known && tg.Exists })
-			if anyExists {
-				ui.Text(c, "当前未选择模型：生成预览将清空已有托管项，请逐项核对删除清单后确认。").FontSize(12).TextColor(t.Warning)
-			} else {
-				ui.Text(c, "当前未选择模型：不会创建空配置；已有配置可显式预览清空托管项。").FontSize(12).TextColor(t.Warning)
-			}
+			ui.Text(c, "当前未选择模型：接入开关需要至少选择一个模型。").FontSize(12).TextColor(t.Warning)
+		} else if len(state.ModelIDs) > 1 {
+			kit.Note(c, "Codex 仅写入首个选中模型作为默认模型，其余模型可在 Codex 内通过 /model 切换。")
 		}
 	})
 }
@@ -137,122 +162,117 @@ func keyIDForDisplay(keys []apikey.Key, labels map[string]string, value string) 
 	return value
 }
 
-func buildTarget(c *ui.Context, model Model, state *State, actions Actions) {
+func buildAgentList(c *ui.Context, model Model, actions Actions) {
 	kit.Card(c, func() {
-		kit.SectionTitle(c, "2. 选择 Agent")
-		ui.Row(c).FillWidth().Wrap().Gap(16).Children(func() {
-			for i := range agentOptions {
-				checked := slices.Contains(state.Agents, i)
-				ui.Checkbox(c.Key("agent-check-"+strconv.Itoa(i)), &checked, agentOptions[i]).
-					Disabled(model.Busy != BusyNone).OnClick(func() { actions.SelectAgent(i, checked) })
+		kit.SectionTitle(c, "Agent 列表")
+		if !model.Wired {
+			kit.Note(c, "开关状态存储未装配：以下开关全部禁用。")
+		}
+		for _, tg := range model.Targets {
+			buildAgentRow(c, model, tg, actions)
+		}
+	})
+}
+
+// buildAgentRow 单行 Agent：品牌图标（或 Monogram）+ 显示名 + 状态副标题 +
+// 右侧开关；行内展开冲突、覆盖勾选、错误与写入结果。开关布尔是派生值
+// （连接记录 / 在途写入方向），点击后在 OnClick 里写回本地副本再交给动作裁决。
+func buildAgentRow(c *ui.Context, model Model, tg Target, actions Actions) {
+	t := c.Theme()
+	disp := displayOf(tg.Agent)
+	ui.Column(c.Key("agent-row-"+strconv.Itoa(tg.Agent))).FillWidth().MinWidth(0).Gap(2).Padding(6, 0).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			if disp.brand != nil {
+				ui.Icon(c, disp.brand).Size(24, 24)
+			} else {
+				kit.Monogram(c, disp.letter)
 			}
+			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Text(c, disp.name).FontSize(13).Bold().SingleLine()
+				subtitle, color := agentSubtitle(tg, model, t)
+				if tg.Connected && !tg.Writing {
+					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+						connectedDot(c)
+						ui.Text(c, subtitle).FontSize(12).TextColor(color)
+					})
+				} else {
+					ui.Text(c, subtitle).FontSize(12).TextColor(color)
+				}
+			})
+			writing := tg.Writing
+			on := tg.Connected
+			if writing {
+				on = tg.WritingOn
+			}
+			sw := ui.Switch(c, &on).Label(disp.name).Disabled(!model.Wired || model.Busy != BusyNone)
+			sw.OnClick(func() {
+				on = !tg.Connected
+				if actions.ToggleAgent != nil {
+					actions.ToggleAgent(tg.Agent, !tg.Connected)
+				}
+			})
 		})
-		for _, tg := range model.Targets {
-			buildTargetInspectRow(c, tg)
+		if len(tg.Conflicts) > 0 {
+			ui.Text(c, "冲突项（默认保留）："+strings.Join(tg.Conflicts, "、")).FontSize(12).TextColor(t.Warning)
+			checked := tg.OverwriteAllowed
+			ui.Checkbox(c, &checked, "允许覆盖未托管配置项").Disabled(model.Busy != BusyNone).
+				OnClick(func() { actions.AllowOverwrite(tg.Agent, checked) })
+			kit.Note(c, "勾选覆盖后重新打开开关即可写入。")
 		}
-		if len(model.Targets) == 0 && model.DataReady {
-			kit.Alert(c, kit.ToneWarning, "请选择至少一个目标 Agent。", nil)
-		}
-	})
-}
-
-func buildTargetInspectRow(c *ui.Context, tg Target) {
-	t := c.Theme()
-	switch {
-	case tg.InspectLoading:
-		ui.Text(c, tg.Kind+"：正在检查…").FontSize(12).TextColor(t.TextMuted)
-	case tg.InspectErr != nil:
-		ui.Text(c, tg.Kind+"：检查失败："+ports.ErrorMessage(tg.InspectErr)).FontSize(12).TextColor(t.Danger)
-	case tg.Known:
-		status := "目标配置不存在"
-		if tg.Exists {
-			status = "目标配置已存在"
-		}
-		ui.Text(c, tg.Kind+"："+tg.Path+" · "+status).FontSize(12)
-	default:
-		ui.Text(c, tg.Kind+"：目标状态尚未就绪。").FontSize(12).TextColor(t.TextMuted)
-	}
-}
-
-func buildPreview(c *ui.Context, model Model, state *State, actions Actions) {
-	t := c.Theme()
-	kit.Card(c, func() {
-		kit.SectionTitle(c, "3. 预览并确认")
-		if model.Busy == BusyPlanning {
-			kit.LoadingState(c, "正在生成只读预览…")
-		}
-		if model.OperationErr != "" {
-			kit.Alert(c, kit.ToneDanger, model.OperationErr, nil)
-		}
-		if model.Notice != "" {
-			kit.Alert(c, kit.ToneInfo, model.Notice, nil)
-		}
-		if codexHintVisible(state) {
-			kit.Note(c, "Codex 仅写入首个选中模型作为默认模型，其余模型可在 Codex 内通过 /model 切换。")
-		}
-		if model.SecretMissing {
-			buildSecretBackfill(c, model, actions)
-		} else if model.RequestHint != "" {
-			ui.Text(c, model.RequestHint).FontSize(12).TextColor(t.Warning)
-		}
-		for _, tg := range model.Targets {
-			buildTargetPreview(c, model, tg, actions)
-		}
-		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-			ui.Button(c, "生成预览").Disabled(!model.CanPlan).OnClick(actions.Plan)
-			ui.PrimaryButton(c, "确认写入…").Disabled(!model.CanApply).OnClick(actions.AskApply)
-		})
-	})
-}
-
-func codexHintVisible(state *State) bool {
-	return len(state.ModelIDs) > 1 && slices.Contains(state.Agents, 2)
-}
-
-func buildTargetPreview(c *ui.Context, model Model, tg Target, actions Actions) {
-	t := c.Theme()
-	ui.Column(c.Key("agent-target-preview-"+strconv.Itoa(tg.Agent))).FillWidth().MinWidth(0).Gap(4).Padding(6, 0).Children(func() {
-		path := tg.Path
-		if path == "" && tg.Preview != nil {
-			path = tg.Preview.Path
-		}
-		ui.Text(c, tg.Kind+"："+path).FontSize(12).Bold()
 		if tg.Err != "" {
 			ui.Text(c, tg.Err).FontSize(12).TextColor(t.Danger)
 		}
-		if p := tg.Preview; p != nil {
-			diffRow(c, "新增", p.Added)
-			diffRow(c, "更新", p.Updated)
-			diffRow(c, "删除托管项", p.Removed)
-			if p.AvailableModelsChanged {
-				ui.Text(c, "可用模型清单也将更新。").FontSize(12).TextColor(t.TextMuted)
-			}
-			if PreviewEmpty(p) {
-				kit.Alert(c, kit.ToneInfo, "预览没有差异，无需写入。", nil)
-			}
-			if len(p.Removed) > 0 {
-				kit.Alert(c, kit.ToneWarning, "最终确认将删除以上本应用托管项；预览无差异时不会写入。", nil)
-			}
-			if len(p.Conflicts) > 0 {
-				ui.Text(c, "冲突项（默认保留）："+strings.Join(p.Conflicts, "、")).FontSize(12).TextColor(t.Warning)
-				checked := tg.OverwriteAllowed
-				ui.Checkbox(c, &checked, "允许覆盖 "+tg.Kind+" 的未托管配置项").Disabled(model.Busy != BusyNone).
-					OnClick(func() { actions.AllowOverwrite(tg.Agent, checked) })
-			}
-			if len(p.Files) > 0 {
-				ui.Button(c, "查看配置").Disabled(model.Busy != BusyNone).OnClick(actions.ShowPreview)
-			}
-		}
-		if tg.Skipped != "" {
-			ui.Text(c, tg.Skipped).FontSize(12).TextColor(t.Warning)
-		}
 		if r := tg.Result; r != nil {
-			ui.Text(c, fmt.Sprintf("已写入 · 新增 %d · 更新 %d · 删除 %d", r.Added, r.Updated, r.Removed)).FontSize(12).Bold()
-			if r.BackupPath != "" {
-				ui.Text(c, "备份路径："+r.BackupPath).FontSize(12).TextColor(t.TextMuted)
+			if r.Applied {
+				if r.On {
+					ui.Text(c, fmt.Sprintf("已写入 · 新增 %d · 更新 %d · 删除 %d", r.Added, r.Updated, r.Removed)).FontSize(12).Bold()
+				} else {
+					ui.Text(c, fmt.Sprintf("已移除托管项 · 删除 %d", r.Removed)).FontSize(12).Bold()
+				}
+				if r.BackupPath != "" {
+					ui.Text(c, "备份路径："+r.BackupPath).FontSize(12).TextColor(t.TextMuted)
+				}
+			} else if r.On {
+				ui.Text(c, "目标配置已与所选一致，视为已接入。").FontSize(12).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "目标没有本应用托管项，连接记录已移除。").FontSize(12).TextColor(t.TextMuted)
 			}
 		}
 	})
+}
+
+// agentSubtitle 状态副标题单行：绿点「已接入 · N 个模型 · 路径」、未接入
+// （含检测到已有配置）、检查中/失败与密钥明文缺失。连接中的行优先显示接入
+// 状态；密钥明文缺失仅在未接入的行提示。
+func agentSubtitle(tg Target, model Model, t *ui.Theme) (string, ui.Color) {
+	switch {
+	case tg.InspectLoading:
+		return "正在检查…", t.TextMuted
+	case tg.InspectErr != nil:
+		return "检查失败：" + ports.ErrorMessage(tg.InspectErr), t.Danger
+	case tg.Writing:
+		if tg.WritingOn {
+			return "正在接入…", t.TextMuted
+		}
+		return "正在移除…", t.TextMuted
+	case tg.Connected:
+		path := tg.ConnectedPath
+		if path == "" {
+			path = tg.Path
+		}
+		return "已接入 · " + strconv.Itoa(tg.ConnectedModels) + " 个模型 · " + path, t.TextMuted
+	case model.SecretMissing:
+		return "密钥明文不在本机", t.Warning
+	case tg.Known && tg.Exists:
+		return "未接入（检测到已有配置 " + tg.Path + "）", t.TextMuted
+	default:
+		return "未接入", t.TextMuted
+	}
+}
+
+// connectedDot 已接入行名前缀的绿点（在副标题里用色块不便，用小圆点元素）。
+func connectedDot(c *ui.Context) ui.Element {
+	return ui.Box(c).Size(6, 6).Radius(3).Background(c.Theme().Success)
 }
 
 func buildSecretBackfill(c *ui.Context, model Model, actions Actions) {
@@ -278,114 +298,6 @@ func buildSecretBackfill(c *ui.Context, model Model, actions Actions) {
 		})
 	}
 	kit.Note(c, "明文只在创建时显示一次；没有明文时，可在 API Key 页新建密钥（会自动存入本机保险库）。")
-}
-
-func buildHistory(c *ui.Context, model Model) {
-	if len(model.History) == 0 {
-		return
-	}
-	kit.Card(c, func() {
-		kit.SectionTitle(c, "本会话同步记录")
-		for _, r := range model.History {
-			ui.Text(c, r.At.Format("15:04:05")+" · "+r.Agent+" · "+r.KeyID+" · 新增 "+fmt.Sprint(r.Added)+" / 更新 "+fmt.Sprint(r.Updated)+" / 删除 "+fmt.Sprint(r.Removed)).FontSize(12)
-			ui.Text(c, r.Path).FontSize(12).TextColor(c.Theme().TextMuted)
-		}
-	})
-}
-
-func buildConfirm(c *ui.Context, model Model, state *State, actions Actions) {
-	if !state.ConfirmOpen {
-		return
-	}
-	pending := model.Busy == BusyApplying
-	open := state.ConfirmOpen
-	modal := ui.Modal(c, &open, func() {
-		ui.Text(c, "确认写入全局配置").FontSize(18).Bold()
-		ui.Scroll(c).FillWidth().MaxHeight(390).Children(func() {
-			needWarn := false
-			for _, tg := range model.Targets {
-				p := tg.Preview
-				if p == nil {
-					continue
-				}
-				if len(p.Conflicts) > 0 && !tg.OverwriteAllowed {
-					ui.Text(c, tg.Kind+"：本次跳过（存在未托管冲突项且未勾选覆盖）").FontSize(12).TextColor(c.Theme().Warning)
-					continue
-				}
-				if PreviewEmpty(p) {
-					continue
-				}
-				path := p.Path
-				if path == "" {
-					path = tg.Path
-				}
-				ui.Text(c, fmt.Sprintf("%s → %s：新增 %d · 更新 %d · 删除 %d", tg.Kind, path, len(p.Added), len(p.Updated), len(p.Removed))).FontSize(12).Bold()
-				diffRow(c, "本次删除", p.Removed)
-				if tg.OverwriteAllowed {
-					diffRow(c, "覆盖冲突", p.Conflicts)
-				}
-				if len(p.Removed) > 0 || (len(p.Conflicts) > 0 && tg.OverwriteAllowed) {
-					needWarn = true
-				}
-			}
-			if needWarn {
-				kit.Alert(c, kit.ToneWarning, "删除与覆盖后果已在预览中逐项列出；确认后才会提交。", nil)
-			}
-		})
-		ui.Row(c).FillWidth().Justify(ui.End).Wrap().Gap(8).Children(func() {
-			ui.Button(c, "取消").Disabled(pending).OnClick(actions.CancelApply)
-			label := "确认写入"
-			if pending {
-				label = "写入进行中…"
-			}
-			ui.PrimaryButton(c, label).Disabled(pending || !model.CanApply).OnClick(actions.ConfirmApply)
-		})
-	})
-	modal.Width(620).MaxWidth(880)
-	if modal.Dismissed() {
-		open = state.ConfirmOpen
-		if !pending {
-			actions.CancelApply()
-		}
-	}
-}
-
-// buildPreviewModal 只渲染 Preview.Files[].Content（将写入文件的原文，允许含 apiKey 明文），
-// 不读取任何其他明文来源，也不把原文写入 State、notice、opErr 或 history。
-func buildPreviewModal(c *ui.Context, model Model, state *State, actions Actions) {
-	if !state.PreviewOpen {
-		return
-	}
-	open := state.PreviewOpen
-	modal := ui.Modal(c, &open, func() {
-		ui.Text(c, "配置预览").FontSize(18).Bold()
-		ui.Scroll(c).FillWidth().MaxHeight(480).Children(func() {
-			for _, tg := range model.Targets {
-				if tg.Preview == nil {
-					continue
-				}
-				for _, file := range tg.Preview.Files {
-					ui.Text(c, tg.Kind+"："+file.Path).FontSize(12).Bold()
-					ui.Text(c, file.Content).Font("monospace").FontSize(11)
-				}
-			}
-		})
-		ui.Row(c).FillWidth().Justify(ui.End).Wrap().Gap(8).Children(func() {
-			ui.Button(c, "关闭").OnClick(actions.ClosePreview)
-		})
-	})
-	modal.Width(760).MaxWidth(960)
-	if modal.Dismissed() {
-		open = state.PreviewOpen
-		actions.ClosePreview()
-	}
-}
-
-func diffRow(c *ui.Context, label string, ids []string) {
-	if len(ids) == 0 {
-		return
-	}
-	ui.Text(c, label+"："+strings.Join(ids, "、")).FontSize(12).TextColor(c.Theme().TextMuted)
 }
 
 func groupNames(ids []string, models []catalog.Model) string {

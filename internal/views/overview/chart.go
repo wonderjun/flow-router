@@ -53,7 +53,19 @@ func buildCreditsChart(c *ui.Context, data Data) {
 			for i, value := range values {
 				description := fmt.Sprintf("%s 实扣 %s 积分", data.Days[i].Label, billing.FormatCredits(value))
 				chart.Rect(c, x.Band(i), y.Span(0, value)).Radius(3).Background(t.Accent).
-					Label(description).Tooltip(description)
+					Label(description)
+				// 命中区画在柱子之后：同列内后画的元素优先命中，悬停整列步长
+				// （含柱间空隙）都命中它而不是矮柱；透明底不遮挡柱子本体。
+				step := float32(1) / float32(len(values))
+				band := chart.Rect(c, chart.Span{Lo: float32(i) * step, Hi: float32(i+1) * step}, chart.Span{Lo: 0, Hi: 1}).
+					Background(ui.Transparent).Tooltip(fmt.Sprintf("%s 实扣 %s 积分", labels[i], billing.FormatCredits(value)))
+				if band.Hovered() {
+					chart.Anchor(c, x.At(i), y.At(value), ui.Center, ui.End, func() {
+						ui.Row(c).Padding(2, 6).Margin(0, 0, 4, 0).Radius(4).Background(t.Background).Border(1, t.Border).Children(func() {
+							ui.Text(c, billing.FormatCredits(value)).NoWrap().FontSize(11).Bold()
+						})
+					}).IgnoreInput(true)
+				}
 			}
 		}).Label("近 14 个本地自然日实扣积分柱图").Description("每个柱子表示当天账本实扣积分").Height(190).Gap(6)
 	})

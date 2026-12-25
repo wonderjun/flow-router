@@ -3,6 +3,7 @@ package fake_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -218,6 +219,264 @@ func TestChangePasswordValidationKeepsSessionUntilSuccess(t *testing.T) {
 		t.Fatal("successful change must revoke old access token")
 	}
 	loginFake(t, gw, adaptertest.PrimaryUser, next)
+}
+
+// payAndSettle 走完整演示支付闭环：创建订单 → 发起支付 → 查询两次（第一次
+// pending、第二次起 paid 并结算）。返回最终订单与每次查询结果数。
+func payAndSettle(t *testing.T, gw ports.Gateway, ctx context.Context, in billing.CreateOrderInput) billing.Order {
+	t.Helper()
+	order, err := gw.CreateOrder(ctx, in)
+	if err != nil {
+		t.Fatalf("创建订单失败: %v", err)
+	}
+	if _, err := gw.CreateOrderPayment(ctx, order.OrderID); err != nil {
+		t.Fatalf("发起支付失败: %v", err)
+	}
+	first, err := gw.Order(ctx, order.OrderID)
+	if err != nil {
+		t.Fatalf("首次查询失败: %v", err)
+	}
+	if first.PayStatus != billing.PayStatusPending {
+		t.Fatalf("首次查询应为 pending, got %q", first.PayStatus)
+	}
+	second, err := gw.Order(ctx, order.OrderID)
+	if err != nil {
+		t.Fatalf("第二次查询失败: %v", err)
+	}
+	if second.PayStatus != billing.PayStatusPaid {
+		t.Fatalf("第二次查询应为 paid, got %q", second.PayStatus)
+	}
+	return second
+}
+
+func balanceValue(t *testing.T, gw ports.Gateway, ctx context.Context) float64 {
+	t.Helper()
+	balance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	v, err := strconv.ParseFloat(balance.Balance, 64)
+	if err != nil {
+		t.Fatalf("余额格式非法: %q", balance.Balance)
+	}
+	return v
+}
+
+// TestPaymentSettleRechargeCredits 余额充值（orderType=5）到账：充值积分
+// 加入余额且批次永不过期，不影响订阅与周期额度。
+func TestPaymentSettleRechargeCredits(t *testing.T) {
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	gw := fake.New(fake.Options{Now: func() time.Time { return now }})
+	ctx := ctxWith(loginFake(t, gw, adaptertest.PrimaryUser, adaptertest.PrimaryPassword))
+	before := balanceValue(t, gw, ctx)
+
+	payAndSettle(t, gw, ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeRecharge, PackID: "recharge-30"})
+
+	if got, want := balanceValue(t, gw, ctx), before+150; got != want {
+		t.Fatalf("充值到账后余额 = %v, want %v（+150）", got, want)
+	}
+	balance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	var rechargeGrant *billing.Grant
+	for i := range balance.Grants {
+		if balance.Grants[i].SourceType == "balance_recharge" {
+			rechargeGrant = &balance.Grants[i]
+		}
+	}
+	if rechargeGrant == nil {
+		t.Fatalf("缺少 balance_recharge 批次: %+v", balance.Grants)
+	}
+	if rechargeGrant.CreditsGranted != "150" || rechargeGrant.ExpireAt != nil {
+		t.Fatalf("充值批次应发放 150 且永不过期: %+v", rechargeGrant)
+	}
+	if balance.Subscription == nil || balance.Subscription.PlanCode != member.PlanCodePro {
+		t.Fatalf("充值不得改变订阅: %+v", balance.Subscription)
+	}
+}
+
+// TestPaymentSettleCustomRechargeAmount 自定义金额充值（orderType=5 +
+// amountCents，不传 packId）：¥10 按最低价在售充值条目费率（recharge-30：
+// ¥30 → 150 积分，即 ¥1 = 5 积分）发放 50 积分，批次永不过期；越界与
+// 非整百金额（整数元口径）以 3037 业务错误拒绝。
+func TestPaymentSettleCustomRechargeAmount(t *testing.T) {
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	gw := fake.New(fake.Options{Now: func() time.Time { return now }})
+	ctx := ctxWith(loginFake(t, gw, adaptertest.PrimaryUser, adaptertest.PrimaryPassword))
+	before := balanceValue(t, gw, ctx)
+
+	order := payAndSettle(t, gw, ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeRecharge, AmountCents: 1000})
+	if order.AmountCents != 1000 || order.PackID != "" {
+		t.Fatalf("自定义金额订单回显错误: %+v", order)
+	}
+	if got, want := balanceValue(t, gw, ctx), before+50; got != want {
+		t.Fatalf("自定义充值到账后余额 = %v, want %v（+50）", got, want)
+	}
+	balance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	var rechargeGrant *billing.Grant
+	for i := range balance.Grants {
+		if balance.Grants[i].SourceType == "balance_recharge" {
+			rechargeGrant = &balance.Grants[i]
+		}
+	}
+	if rechargeGrant == nil {
+		t.Fatalf("缺少 balance_recharge 批次: %+v", balance.Grants)
+	}
+	if rechargeGrant.CreditsGranted != "50" || rechargeGrant.ExpireAt != nil {
+		t.Fatalf("自定义充值批次应发放 50 且永不过期: %+v", rechargeGrant)
+	}
+
+	for _, cents := range []int64{999, 1_000_001, 1050} {
+		_, err := gw.CreateOrder(ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeRecharge, AmountCents: cents})
+		var pe *ports.Error
+		if err == nil || !errors.As(err, &pe) || pe.Kind != ports.KindBusiness {
+			t.Fatalf("非法金额 %d 应为业务错误: %v", cents, err)
+		}
+		if got := balanceValue(t, gw, ctx); got != before+50 {
+			t.Fatalf("被拒绝的订单不得改变余额: %v ≠ %v", got, before+50)
+		}
+	}
+}
+
+// TestPaymentSettlePlanUpgradeReplacesSubscription 订阅类订单（orderType=3）
+// 到账：当前订阅替换为付费目标档位（一个月新周期）、周期积分按新档发放、
+// entitlement 档位随之变化。
+func TestPaymentSettlePlanUpgradeReplacesSubscription(t *testing.T) {
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	gw := fake.New(fake.Options{Now: func() time.Time { return now }})
+	ctx := ctxWith(loginFake(t, gw, adaptertest.PrimaryUser, adaptertest.PrimaryPassword))
+
+	payAndSettle(t, gw, ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeUpgrade, PlanID: "plan-max"})
+
+	balance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	if balance.Subscription == nil {
+		t.Fatal("结算后应有订阅")
+	}
+	sub := balance.Subscription
+	if sub.PlanCode != member.PlanCodeMax || sub.PlanID != "plan-max" {
+		t.Fatalf("订阅应替换为 max 档: %+v", sub)
+	}
+	startAt, err := time.ParseInLocation("2006-01-02 15:04:05", sub.StartAt, time.UTC)
+	if err != nil {
+		t.Fatalf("StartAt 解析失败: %q", sub.StartAt)
+	}
+	expireAt, err := time.ParseInLocation("2006-01-02 15:04:05", sub.ExpireAt, time.UTC)
+	if err != nil {
+		t.Fatalf("ExpireAt 解析失败: %q", sub.ExpireAt)
+	}
+	if !startAt.Equal(now) {
+		t.Fatalf("新订阅应始于结算时刻 %v, got %v", now, startAt)
+	}
+	if !expireAt.Equal(now.AddDate(0, 1, 0)) {
+		t.Fatalf("新订阅应为一个月周期, got %v", expireAt)
+	}
+	// 新周期发放 max 档的 1200 积分；上周期 subscription_cycle 批次作废，
+	// 周期总额重置为新档口径。
+	summary, err := gw.Credits(ctx)
+	if err != nil {
+		t.Fatalf("积分汇总失败: %v", err)
+	}
+	if summary.TotalCredits != "1200" {
+		t.Fatalf("周期总额应为 max 档 1200, got %q", summary.TotalCredits)
+	}
+	cycleGrants := 0
+	for _, grant := range balance.Grants {
+		if grant.SourceType == "subscription_cycle" {
+			cycleGrants++
+			if grant.CreditsRemaining != "1200" {
+				t.Fatalf("新周期批次应为 1200 全额: %+v", grant)
+			}
+		}
+	}
+	if cycleGrants != 1 {
+		t.Fatalf("应恰有一个 subscription_cycle 批次（旧的已作废）, got %d", cycleGrants)
+	}
+	if balance.Entitlement.PlanCode != member.PlanCodeMax {
+		t.Fatalf("entitlement 应随档位变为 max: %+v", balance.Entitlement)
+	}
+}
+
+// TestPaymentSettlePackAnchorsSubscriptionExpiry 加油包（orderType=4）到账：
+// 积分加入余额，批次到期锚定当前订阅到期时刻。
+func TestPaymentSettlePackAnchorsSubscriptionExpiry(t *testing.T) {
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	gw := fake.New(fake.Options{Now: func() time.Time { return now }})
+	ctx := ctxWith(loginFake(t, gw, adaptertest.PrimaryUser, adaptertest.PrimaryPassword))
+	before := balanceValue(t, gw, ctx)
+	seedBalance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	subExpire, err := time.ParseInLocation("2006-01-02 15:04:05", seedBalance.Subscription.ExpireAt, time.UTC)
+	if err != nil {
+		t.Fatalf("订阅到期解析失败: %v", err)
+	}
+
+	payAndSettle(t, gw, ctx, billing.CreateOrderInput{OrderType: billing.OrderTypePack, PackID: "pack-100"})
+
+	if got, want := balanceValue(t, gw, ctx), before+100; got != want {
+		t.Fatalf("加油包到账后余额 = %v, want %v（+100）", got, want)
+	}
+	balance, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	var packGrant *billing.Grant
+	for i := range balance.Grants {
+		if balance.Grants[i].SourceType == "pack_purchase" {
+			packGrant = &balance.Grants[i]
+		}
+	}
+	if packGrant == nil {
+		t.Fatalf("缺少 pack_purchase 批次: %+v", balance.Grants)
+	}
+	if packGrant.ExpireAt == nil || !packGrant.ExpireAt.Equal(subExpire) {
+		t.Fatalf("加油包批次应锚定订阅到期 %v, got %+v", subExpire, packGrant.ExpireAt)
+	}
+}
+
+// TestPaymentSettleIdempotentOnRepeatQueries 结算幂等：paid 之后重复查询
+// 订单不会重复发放积分或重建订阅。
+func TestPaymentSettleIdempotentOnRepeatQueries(t *testing.T) {
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	gw := fake.New(fake.Options{Now: func() time.Time { return now }})
+	ctx := ctxWith(loginFake(t, gw, adaptertest.PrimaryUser, adaptertest.PrimaryPassword))
+
+	order := payAndSettle(t, gw, ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeRecharge, PackID: "recharge-30"})
+	settled := balanceValue(t, gw, ctx)
+	summaryAfter, err := gw.Credits(ctx)
+	if err != nil {
+		t.Fatalf("积分汇总失败: %v", err)
+	}
+	balanceAfter, err := gw.Balance(ctx)
+	if err != nil {
+		t.Fatalf("余额查询失败: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		again, err := gw.Order(ctx, order.OrderID)
+		if err != nil {
+			t.Fatalf("重复查询失败: %v", err)
+		}
+		if again.PayStatus != billing.PayStatusPaid {
+			t.Fatalf("重复查询应保持 paid, got %q", again.PayStatus)
+		}
+		if got := balanceValue(t, gw, ctx); got != settled {
+			t.Fatalf("重复查询不得重复发放: 余额 %v ≠ 结算后 %v", got, settled)
+		}
+	}
+	if summary, _ := gw.Credits(ctx); summary != summaryAfter {
+		t.Fatalf("积分汇总漂移: %+v ≠ %+v", summary, summaryAfter)
+	}
+	if balance, _ := gw.Balance(ctx); len(balance.Grants) != len(balanceAfter.Grants) {
+		t.Fatalf("批次数量漂移: %d ≠ %d", len(balance.Grants), len(balanceAfter.Grants))
+	}
 }
 
 func strPtr(s string) *string { return &s }

@@ -20,6 +20,7 @@ type harness struct {
 	tt      *ui.Tester
 	gw      *portstest.GatewayStub
 	target  *portstest.AgentTargetStub
+	conns   *portstest.AgentConnectionsStub
 	system  *portstest.SystemStub
 	updater *portstest.UpdaterStub
 	store   *portstest.MemTokenStore
@@ -39,6 +40,7 @@ func newHarness(t testing.TB) *harness {
 		t:       t,
 		gw:      &portstest.GatewayStub{},
 		target:  &portstest.AgentTargetStub{},
+		conns:   &portstest.AgentConnectionsStub{},
 		system:  &portstest.SystemStub{},
 		updater: &portstest.UpdaterStub{Enable: true, Automatic: true},
 		store:   &portstest.MemTokenStore{},
@@ -47,16 +49,18 @@ func newHarness(t testing.TB) *harness {
 	}
 	h.installGateway()
 	a := New(Deps{
-		Gateway:     h.gw,
-		Tokens:      h.store,
-		System:      h.system,
-		AgentTarget: h.target,
-		Updater:     h.updater,
-		Now:         func() time.Time { return h.now },
-		Demo:        true,
+		Gateway:          h.gw,
+		Tokens:           h.store,
+		System:           h.system,
+		AgentTarget:      h.target,
+		AgentConnections: h.conns,
+		Updater:          h.updater,
+		Now:              func() time.Time { return h.now },
+		Demo:             true,
 	})
 	a.dispatch = h.disp
 	a.async = func(fn func()) { fn() }
+	a.subscriptionRetryDelay = 0 // 测试里不等待目录自动重试的 1s 间隔
 	h.a = a
 	h.tt = ui.NewTester(a.View, 1200, 780)
 	return h

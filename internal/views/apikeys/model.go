@@ -9,6 +9,7 @@ import (
 
 	domainapikey "flow-router/internal/domain/apikey"
 	"flow-router/internal/domain/catalog"
+	"flow-router/internal/views/kit"
 )
 
 // MutationKind 是页面写操作类别；Busy 期间禁止重复提交和同类动作。
@@ -68,7 +69,8 @@ type ExamplesState struct {
 	APIBase  string
 	Protocol string
 	Language string
-	Notice   string
+	// Toast 示例代码复制结果（Toast 弹出）。
+	Toast kit.ToastState
 }
 
 // State 由 App 持有并在登出/会话失效时整体重置。
@@ -81,7 +83,9 @@ type State struct {
 	ClearGroupsOpen bool
 	Examples        ExamplesState
 	SecretOpen      bool
-	Notice          string
+	// Toast 「密钥已更新 / 已撤销 / 已删除 / 已复制」等一次性提示（Toast 弹出）；
+	// 错误与警告仍经 Alert / 表单错误常驻显示。
+	Toast kit.ToastState
 }
 
 // Actions 是主线程动作回调。复制文本由 app 层经 System 端口异步执行。

@@ -48,6 +48,25 @@ func StatCard(c *ui.Context, label, value, hint string, tone Tone) ui.Element {
 	})
 }
 
+// StatCardTip 统计卡：标签行右侧带信息图标，统计口径等说明放进图标的
+// Tooltip，卡片上不渲染提示文字行；下方只有大数值。StatCard 保留给仍需要
+// 常驻提示行的页面。
+func StatCardTip(c *ui.Context, label, value, tip string, tone Tone) ui.Element {
+	t := c.Theme()
+	fg, _ := tone.colors(t)
+	return ui.Column(c).Grow(1).Padding(14).Gap(4).Radius(10).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		// 整行标题都是悬浮目标（图标只有十几像素，单独悬停很难命中），悬停
+		// 0.6 秒后在行上方显示提示；辅助技术把整行读作「<标签>说明」。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Padding(0, 4).Radius(6).
+			Label(label + "说明").Tooltip(tip).Children(func() {
+			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted).SingleLine().Grow(1)
+			ui.Icon(c, Info).FontSize(14).TextColor(t.TextMuted)
+		})
+		ui.Text(c, value).FontSize(22).Bold().TextColor(fg)
+	})
+}
+
 // Badge 语义徽标：圆角小标签。默认按内容宽度对齐到交叉轴起点，
 // 在 Column/Row 中都不会被拉伸成整宽条。
 func Badge(c *ui.Context, text string, tone Tone) ui.Element {
@@ -123,8 +142,9 @@ func ErrorState(c *ui.Context, message string, retry func()) ui.Element {
 // CopyButton 复制按钮：点击把 text 交给 onCopy（由调用方写剪贴板），
 // 按钮自身不接触系统剪贴板。
 func CopyButton(c *ui.Context, text string, onCopy func(text string)) ui.Element {
-	return ui.Button(c, "").Label("复制").Tooltip("复制").
-		Children(func() { ui.Icon(c, Copy) }).
+	// 无边框的纯图标按钮：只保留复制图标与悬浮提示，紧贴被复制的文本。
+	return ui.ButtonBase(c).Padding(4).Radius(6).Label("复制").Tooltip("复制").
+		Children(func() { ui.Icon(c, Copy).FontSize(14).TextColor(c.Theme().TextMuted) }).
 		OnClick(func() { onCopy(text) })
 }
 

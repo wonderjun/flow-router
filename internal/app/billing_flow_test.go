@@ -47,7 +47,7 @@ func TestOverviewAndBillingLoadingStatesAreDistinct(t *testing.T) {
 	}
 }
 
-func TestBillingDefaultRangeGatewayPaginationAndEcho(t *testing.T) {
+func TestBillingDefaultRangeReadsAllAndPaginatesLocally(t *testing.T) {
 	h := newHarness(t)
 	loc, err := time.LoadLocation("America/Los_Angeles")
 	if err != nil {
@@ -56,7 +56,7 @@ func TestBillingDefaultRangeGatewayPaginationAndEcho(t *testing.T) {
 	h.now = time.Date(2026, 3, 9, 12, 0, 0, 0, loc)
 	h.startAuthenticated()
 	records := b3Records(h.now, 45)
-	queries := recordB3Queries(t, h, records, 10) // 模拟服务端将页大小回显为 10。
+	queries := recordB3Queries(t, h, records, 10) // 网关将页大小钳到 10，全量读取逐页翻完。
 
 	h.a.navigate(RouteBilling)
 	h.runAll()
@@ -64,59 +64,68 @@ func TestBillingDefaultRangeGatewayPaginationAndEcho(t *testing.T) {
 	if data.Query.StartDate != "2026-02-24" || data.Query.EndDate != "2026-03-09" {
 		t.Fatalf("default dates = %+v", data.Query)
 	}
-	if data.Page.CurrentPage != 1 || data.Page.PageSize != 10 || data.Page.Total != 45 || len(data.Page.Items) != 10 {
+	// 45 条记录以每页 10 条回显，全量读取应翻 5 页；统计覆盖整个日期范围。
+	if len(*queries) != 5 {
+		t.Fatalf("full-range reads = %d, want 5: %+v", len(*queries), *queries)
+	}
+	if data.Page.CurrentPage != 1 || data.Page.PageSize != 20 || data.Page.Total != 45 || len(data.Page.Items) != 20 {
 		t.Fatalf("first page = %+v", data.Page)
 	}
-	if data.Summary.RequestCount != 10 || data.Summary.TotalBilledCredits != 10 || !strings.Contains(data.Scope, "当前页统计") {
-		t.Fatalf("current-page stats = %+v scope=%q", data.Summary, data.Scope)
+	if data.Summary.RequestCount != 45 || data.Summary.TotalBilledCredits != 45 || !strings.Contains(data.Scope, "完整日期范围统计") || !strings.Contains(data.Scope, "45 条") {
+		t.Fatalf("range stats = %+v scope=%q", data.Summary, data.Scope)
 	}
 	if !h.tt.HasText("用量记录") {
 		t.Fatalf("billing view missing: %q", h.tt.Texts())
 	}
 
-	// 分页固定在数据区之后：780px 窗口中位于首屏之外，滚动到底部再翻页。
+	// 翻页全部本地完成，不再产生网关调用。
 	h.tt.Scroll(850, 150, 0, 2000)
 	h.tt.Frame()
 	_ = h.tt.Click("下一页")
 	h.runAll()
-	if got := (*queries)[1]; got.CurrentPage != 2 || got.PageSize != 10 {
-		t.Fatalf("next query did not respect echo: %+v", got)
+	if len(*queries) != 5 {
+		t.Fatalf("local pagination repeated gateway IO: %d calls", len(*queries))
 	}
-	if h.a.billingPage.data.Data().Page.CurrentPage != 2 {
-		t.Fatal("next page not applied")
+	if h.a.billingPage.data.Data().Page.CurrentPage != 2 || len(h.a.billingPage.data.Data().Page.Items) != 20 {
+		t.Fatalf("next page not applied: %+v", h.a.billingPage.data.Data().Page)
 	}
 	h.tt.Scroll(850, 150, 0, 2000)
 	h.tt.Frame()
 	_ = h.tt.Click("上一页")
 	h.runAll()
-	if got := (*queries)[2]; got.CurrentPage != 1 || got.PageSize != 10 {
-		t.Fatalf("prev query did not respect echo: %+v", got)
+	if len(*queries) != 5 || h.a.billingPage.data.Data().Page.CurrentPage != 1 {
+		t.Fatalf("prev page not applied: calls=%d page=%+v", len(*queries), h.a.billingPage.data.Data().Page)
 	}
 }
 
-func TestBillingRouteBackForwardDoesNotRepeatLoad(t *testing.T) {
+// TestBillingRouteBackForwardReloadsOnReenter 切换菜单即刷新：返回总览不重载
+// 账单页；前进重新进入账单页时恰好重载一次，渲染帧本身不触发 IO。
+func TestBillingRouteBackForwardReloadsOnReenter(t *testing.T) {
 	h := newHarness(t)
 	h.now = time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	h.startAuthenticated()
 	queries := recordB3Queries(t, h, b3Records(h.now, 3), 100)
 	h.a.navigate(RouteBilling)
 	h.runAll()
+	gen := h.a.billingPage.data.gen
 	if len(*queries) != 1 {
 		t.Fatalf("initial billing calls = %d", len(*queries))
 	}
 	h.a.router.Back()
 	h.runAll()
-	if h.a.router.Path() != RouteOverview || len(*queries) != 1 {
-		t.Fatalf("back reloaded billing: path=%q calls=%d", h.a.router.Path(), len(*queries))
+	if h.a.router.Path() != RouteOverview || h.a.billingPage.data.gen != gen {
+		t.Fatalf("back must leave billing without reloading it: path=%q gen=%d", h.a.router.Path(), h.a.billingPage.data.gen)
 	}
+	before := len(*queries)
 	h.a.router.Forward()
 	h.runAll()
-	if h.a.router.Path() != RouteBilling || len(*queries) != 1 {
-		t.Fatalf("forward reloaded billing: path=%q calls=%d", h.a.router.Path(), len(*queries))
+	if h.a.router.Path() != RouteBilling || h.a.billingPage.data.gen != gen+1 || len(*queries) != before+1 {
+		t.Fatalf("forward must reload billing exactly once: path=%q gen=%d calls=%d", h.a.router.Path(), h.a.billingPage.data.gen, len(*queries)-before)
 	}
+	after := len(*queries)
 	h.tt.Frame()
 	h.tt.Frame()
-	if len(*queries) != 1 {
+	if len(*queries) != after {
 		t.Fatal("billing render frames repeated IO")
 	}
 }
@@ -141,10 +150,10 @@ func TestBillingFiltersAcrossAllPagesThenPaginatesLocally(t *testing.T) {
 	if data.Summary.RequestCount != 35 || data.Summary.TotalBilledCredits != 35 {
 		t.Fatalf("filtered stats are not complete: %+v", data.Summary)
 	}
-	if len(*queries) != 4 { // 初始无筛选一页 + 完整筛选三页。
-		t.Fatalf("usage calls = %d, want 4: %+v", len(*queries), *queries)
+	if len(*queries) != 6 { // 初始无筛选全量三页 + 提交筛选后全量三页。
+		t.Fatalf("usage calls = %d, want 6: %+v", len(*queries), *queries)
 	}
-	for _, q := range (*queries)[1:] {
+	for _, q := range (*queries)[3:] {
 		if q.PageSize != 100 || q.CurrentPage < 1 || q.CurrentPage > 3 {
 			t.Fatalf("full-filter query = %+v", q)
 		}
@@ -161,7 +170,7 @@ func TestBillingFiltersAcrossAllPagesThenPaginatesLocally(t *testing.T) {
 	if data.Page.CurrentPage != 2 || data.Page.Total != 35 || len(data.Page.Items) != 15 {
 		t.Fatalf("local second page = %+v", data.Page)
 	}
-	if len(*queries) != 4 {
+	if len(*queries) != 6 {
 		t.Fatal("local pagination repeated gateway IO")
 	}
 	if !strings.Contains(data.Scope, "完整筛选统计") || !strings.Contains(data.Scope, "205 条") {
@@ -222,20 +231,20 @@ func TestBillingEmptyValidationAndDateSpanGuard(t *testing.T) {
 
 	h.a.billingPage.view.End = h.a.billingPage.view.Start.AddDate(0, 0, -1)
 	h.a.submitBilling()
-	if h.a.billingPage.view.ValidationError != "起始日期不能晚于结束日期" || len(*queries) != 1 {
-		t.Fatalf("invalid order guard: err=%q calls=%d", h.a.billingPage.view.ValidationError, len(*queries))
+	if h.a.billingPage.view.Toast.Msg != "起始日期不能晚于结束日期" || len(*queries) != 1 {
+		t.Fatalf("invalid order guard: err=%q calls=%d", h.a.billingPage.view.Toast.Msg, len(*queries))
 	}
 	h.a.billingPage.view.End = h.now
 	h.a.billingPage.view.Start = h.now.AddDate(0, 0, -92) // 含首尾共 93 天。
 	h.a.submitBilling()
-	if !strings.Contains(h.a.billingPage.view.ValidationError, "最多 92 天") || len(*queries) != 1 {
-		t.Fatalf("span guard: err=%q calls=%d", h.a.billingPage.view.ValidationError, len(*queries))
+	if !strings.Contains(h.a.billingPage.view.Toast.Msg, "最多 92 天") || len(*queries) != 1 {
+		t.Fatalf("span guard: err=%q calls=%d", h.a.billingPage.view.Toast.Msg, len(*queries))
 	}
 	h.a.billingPage.view.Start = h.now.AddDate(0, 0, -91) // 92 天允许。
 	h.a.submitBilling()
 	h.runAll()
-	if h.a.billingPage.view.ValidationError != "" || len(*queries) != 2 {
-		t.Fatalf("valid 92-day range rejected: err=%q calls=%d", h.a.billingPage.view.ValidationError, len(*queries))
+	if h.a.billingPage.view.Toast.Msg != "" || len(*queries) != 2 {
+		t.Fatalf("valid 92-day range rejected: err=%q calls=%d", h.a.billingPage.view.Toast.Msg, len(*queries))
 	}
 }
 
@@ -365,6 +374,22 @@ func TestBillingDateRangeUsesAddDateAcrossDST(t *testing.T) {
 	}
 	if got := end.Sub(start); got != 71*time.Hour {
 		t.Fatalf("three natural days across DST = %v, want 71h", got)
+	}
+}
+
+func TestBillingScopeText(t *testing.T) {
+	if got := billingScopeText(45, false); got != "完整日期范围统计：已读取 45 条记录。" {
+		t.Fatalf("unfiltered scope = %q", got)
+	}
+	if got := billingScopeText(205, true); got != "完整筛选统计：已读取 205 条日期范围记录，再按服务/来源完整筛选。" {
+		t.Fatalf("filtered scope = %q", got)
+	}
+	got := billingScopeText(usageMaxRecords, false)
+	if !strings.HasSuffix(got, "已达 10000 条上限，统计不含更早记录。") {
+		t.Fatalf("cap disclosure missing: %q", got)
+	}
+	if got := billingScopeText(usageMaxRecords-1, false); strings.Contains(got, "已达") {
+		t.Fatalf("cap disclosure leaked below limit: %q", got)
 	}
 }
 

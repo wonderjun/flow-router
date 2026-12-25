@@ -1,5 +1,5 @@
-// Package overview 总览页：会员、当前周期额度、近 14 个本地自然日实扣、
-// 最近请求与有效积分批次的纯投影。
+// Package overview 总览页：会员、当前周期额度、近 14 个本地自然日实扣
+// 与有效积分批次的纯投影。
 package overview
 
 import (
@@ -18,7 +18,6 @@ type Data struct {
 	Entitlement  member.Entitlement
 	Subscription *member.Subscription
 	Days         []billing.DayCredits
-	Recent       []billing.UsageRecord
 	Grants       []billing.Grant
 	WindowStart  time.Time
 	WindowEnd    time.Time
@@ -45,7 +44,6 @@ type Actions struct {
 
 // State 保存有状态控件的持久身份，由 App 持有并在登出时清零。
 type State struct {
-	Recent ui.ListState
 	Grants ui.ListState
 	Scroll ui.ScrollState
 }

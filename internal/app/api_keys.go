@@ -28,13 +28,13 @@ type apiKeyPageState struct {
 func (p *apiKeyPageState) resetPage() { *p = apiKeyPageState{} }
 
 func (a *App) enterAPIKeys() {
-	if a.apiKeyPage.keys.Status() == StatusIdle || (a.apiKeyPage.dirty && a.apiKeyPage.keys.Status() != StatusLoading) {
-		a.apiKeyPage.dirty = false
-		a.loadAPIKeys()
+	// 变更进行中不刷新：由变更完成回调负责重载，避免中途覆盖表单/列表。
+	if a.apiKeyPage.busy != apikeysview.MutationNone {
+		return
 	}
-	if a.apiKeyPage.groups.Status() == StatusIdle {
-		a.loadAPIKeyGroups()
-	}
+	a.apiKeyPage.dirty = false
+	a.loadAPIKeys()
+	a.loadAPIKeyGroups()
 }
 
 func (a *App) refreshAPIKeys() {
@@ -312,7 +312,7 @@ func (a *App) submitEditAPIKeyConfirmed(confirmed bool) {
 		return
 	}
 	if input.Name == nil && input.Description == nil && input.CreditLimit == nil && input.ExpireAt == nil && input.PlatformGroupIDs == nil {
-		p.view.Notice = "没有需要保存的修改"
+		p.view.Toast.Show("没有需要保存的修改")
 		return
 	}
 	keyID := st.Draft.Original.KeyID
@@ -334,7 +334,7 @@ func (a *App) submitEditAPIKeyConfirmed(confirmed bool) {
 			}
 			if routeSeq == p.routeSeq && a.activeRoute == RouteAPIKeys && dialogSeq == p.dialogSeq && st.Open {
 				p.view.Edit = apikeysview.FormState{}
-				p.view.Notice = "密钥已更新"
+				p.view.Toast.Show("密钥已更新")
 			}
 			a.refreshAPIKeysAfterMutation()
 		})
@@ -393,9 +393,9 @@ func (a *App) confirmAPIKeyAction() {
 			if routeSeq == p.routeSeq && a.activeRoute == RouteAPIKeys && dialogSeq == p.dialogSeq && confirm.Open && confirm.Kind == kind && confirm.KeyID == keyID {
 				p.view.Confirm = apikeysview.ConfirmState{}
 				if kind == apikeysview.ConfirmRevoke {
-					p.view.Notice = "密钥已撤销"
+					p.view.Toast.Show("密钥已撤销")
 				} else {
-					p.view.Notice = "密钥已删除"
+					p.view.Toast.Show("密钥已删除")
 				}
 			}
 			a.refreshAPIKeysAfterMutation()
@@ -488,9 +488,9 @@ func (a *App) copyAPIKeySecret() {
 				return
 			}
 			if err != nil {
-				a.apiKeyPage.view.Notice = "复制失败，请手动选择明文复制"
+				a.apiKeyPage.view.Toast.ShowError("复制失败，请手动选择明文复制")
 			} else {
-				a.apiKeyPage.view.Notice = "已复制到剪贴板"
+				a.apiKeyPage.view.Toast.Show("已复制到剪贴板")
 			}
 		})
 	})
@@ -508,9 +508,9 @@ func (a *App) copyAPIKeyText(text string) {
 				return
 			}
 			if err != nil {
-				a.apiKeyPage.view.Examples.Notice = "复制失败，请手动选择代码"
+				a.apiKeyPage.view.Examples.Toast.ShowError("复制失败，请手动选择代码")
 			} else {
-				a.apiKeyPage.view.Examples.Notice = "示例已复制"
+				a.apiKeyPage.view.Examples.Toast.Show("示例已复制")
 			}
 		})
 	})
@@ -519,7 +519,6 @@ func (a *App) copyAPIKeyText(text string) {
 func (a *App) closeAPIKeySecret() {
 	a.apiKeyPage.plaintext = ""
 	a.apiKeyPage.view.SecretOpen = false
-	a.apiKeyPage.view.Notice = ""
 }
 
 // leaveAPIKeys 在路由离开时清掉一次性明文和对话框；后台写操作可继续完成，
@@ -535,5 +534,4 @@ func (a *App) leaveAPIKeys() {
 	p.view.ClearGroupsOpen = false
 	p.view.Examples = apikeysview.ExamplesState{}
 	p.view.SecretOpen = false
-	p.view.Notice = ""
 }

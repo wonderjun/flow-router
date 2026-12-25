@@ -10,7 +10,7 @@ func buildExamplesDialog(c *ui.Context, state *State, actions Actions) {
 	st := &state.Examples
 	modal := ui.Modal(c, &st.Open, func() {
 		ui.Text(c, "调用示例（演示）").FontSize(18).Bold()
-		kit.Alert(c, kit.ToneInfo, "示例只含固定占位符 YOUR_API_KEY，不会替您发送请求。复制后请自行替换并确认目标地址。", nil)
+		kit.Note(c, "示例只含固定占位符 YOUR_API_KEY，不会替您发送请求；复制后请自行替换并确认目标地址。")
 		protocol := 0
 		if st.Protocol == ExampleAnthropic {
 			protocol = 1
@@ -27,10 +27,8 @@ func buildExamplesDialog(c *ui.Context, state *State, actions Actions) {
 		})
 		code := st.ExampleCode()
 		ui.TextArea(c, &code).Label("调用示例代码").ReadOnly(true).Height(300).MaxHeight(420)
+		kit.ConsumeToast(c, "apikeys-examples-toast", &st.Toast)
 		ui.Row(c).FillWidth().Justify(ui.End).Wrap().Gap(8).Children(func() {
-			if st.Notice != "" {
-				ui.Text(c, st.Notice).FontSize(12).TextColor(c.Theme().TextMuted)
-			}
 			kit.CopyButton(c, st.ExampleCode(), actions.CopyText)
 			ui.Button(c, "关闭").OnClick(actions.CloseExamples)
 		})
@@ -50,9 +48,6 @@ func buildSecretDialog(c *ui.Context, state *State, secret string, actions Actio
 			ui.TextInput(c, &value).ReadOnly(true).AutoFocus()
 		})
 		ui.Row(c).FillWidth().Justify(ui.End).Wrap().Gap(8).Children(func() {
-			if state.Notice != "" {
-				ui.Text(c, state.Notice).FontSize(12).TextColor(c.Theme().TextMuted)
-			}
 			kit.CopyButton(c, secret, func(string) { actions.CopySecret() })
 			ui.PrimaryButton(c, "我已保存，关闭").OnClick(actions.CloseSecret)
 		})

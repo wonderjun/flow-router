@@ -21,9 +21,7 @@ func Build(c *ui.Context, model Model, state *State, secret string, actions Acti
 				ui.Button(c, "刷新").Disabled(model.KeyLoading || model.Busy != MutationNone).OnClick(actions.Refresh)
 				ui.PrimaryButton(c, "创建密钥").Disabled(model.KeyLoading || model.Busy != MutationNone).OnClick(actions.OpenCreate)
 			})
-			if state.Notice != "" {
-				kit.Alert(c, kit.ToneInfo, state.Notice, nil)
-			}
+			kit.ConsumeToast(c, "apikeys-toast", &state.Toast)
 			if model.GroupErr != nil {
 				kit.Alert(c, kit.ToneWarning, "授权目录加载失败："+ports.ErrorMessage(model.GroupErr)+"。已显示授权不会被修改。", nil)
 				ui.Button(c, "重试授权目录").OnClick(actions.RetryGroups)
@@ -49,9 +47,9 @@ func buildKeyResults(c *ui.Context, model Model, state *State, actions Actions, 
 		})
 	default:
 		if model.KeyErr != nil {
-			kit.Alert(c, kit.ToneWarning, "刷新失败，当前保留上一次列表："+ports.ErrorMessage(model.KeyErr), actions.RetryKeys)
+			kit.ToastOnChange(c, "apikeys-refresh-err", "刷新失败，当前保留上一次列表："+ports.ErrorMessage(model.KeyErr), true, "重试", actions.RetryKeys)
 		} else if model.KeyLoading {
-			kit.Alert(c, kit.ToneInfo, "正在刷新，当前保留上一次列表。", nil)
+			kit.ToastOnChange(c, "apikeys-refreshing", "正在刷新，当前保留上一次列表。", false, "", nil)
 		}
 		buildKeyList(c, model, state, actions, now, loc)
 	}

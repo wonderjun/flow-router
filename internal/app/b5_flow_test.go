@@ -88,8 +88,8 @@ func TestB5PasswordValidationPendingAndSuccessExpiresLocalSession(t *testing.T) 
 	if changes != 1 || strings.Count(strings.Join(h.calls, ","), "me") != meCalls || strings.Contains(strings.Join(h.calls, ","), "refresh") {
 		t.Fatalf("success must not send Me/refresh: calls=%q", h.calls)
 	}
-	if h.a.phase != PhaseAnonymous || h.a.auth.Notice != passwordChangedNotice || !h.tt.HasText(passwordChangedNotice) {
-		t.Fatalf("success did not return to login: phase=%v notice=%q texts=%q", h.a.phase, h.a.auth.Notice, h.tt.Texts())
+	if h.a.phase != PhaseAnonymous || h.a.auth.Toast.Msg != passwordChangedNotice || !h.tt.HasText(passwordChangedNotice) {
+		t.Fatalf("success did not return to login: phase=%v notice=%q texts=%q", h.a.phase, h.a.auth.Toast.Msg, h.tt.Texts())
 	}
 	if _, err := h.store.Load(context.Background()); !errors.Is(err, ports.ErrNoSession) {
 		t.Fatalf("local session not cleared: %v", err)
@@ -143,10 +143,12 @@ func TestB5PasswordInFlightSurvivesRouteRoundTripAndFailureAllowsRetry(t *testin
 	}
 
 	// 即便旧表单被重新构造成可用草稿，提交门也必须独立于表单 Pending 生效。
+	// 往返经过总览会排队一次总览刷新（切换菜单即刷新），提交本身不得再新增任务。
+	before := len(jobs.jobs)
 	st.Open = true
 	st.OldPassword, st.NewPassword, st.Confirm, st.Touched = "old666", "new666", "new666", true
 	h.a.submitProfilePassword()
-	if changes != 0 || len(jobs.jobs) != 1 || st.Pending {
+	if changes != 0 || len(jobs.jobs) != before || st.Pending {
 		t.Fatalf("route round trip queued a duplicate password write: changes=%d jobs=%d state=%+v", changes, len(jobs.jobs), st)
 	}
 	h.a.closeProfilePassword()
@@ -158,6 +160,11 @@ func TestB5PasswordInFlightSurvivesRouteRoundTripAndFailureAllowsRetry(t *testin
 	}
 	if h.tt.HasText(oldFailure) {
 		t.Fatalf("old failure leaked into returned profile: %q", h.tt.Texts())
+	}
+	// 往返总览排队的刷新任务与密码流程无关，先跑完以免干扰后续任务计数。
+	for len(jobs.jobs) > 0 {
+		jobs.runNext(t)
+		h.runAll()
 	}
 	button, ok = h.tt.AccessByRole(ui.RoleButton, "修改密码")
 	if !ok || button.Disabled {
@@ -175,8 +182,8 @@ func TestB5PasswordInFlightSurvivesRouteRoundTripAndFailureAllowsRetry(t *testin
 	}
 	jobs.runNext(t)
 	h.runAll()
-	if changes != 2 || h.a.phase != PhaseAnonymous || h.a.auth.Notice != passwordChangedNotice {
-		t.Fatalf("retry after old failure did not succeed: changes=%d phase=%v notice=%q", changes, h.a.phase, h.a.auth.Notice)
+	if changes != 2 || h.a.phase != PhaseAnonymous || h.a.auth.Toast.Msg != passwordChangedNotice {
+		t.Fatalf("retry after old failure did not succeed: changes=%d phase=%v notice=%q", changes, h.a.phase, h.a.auth.Toast.Msg)
 	}
 }
 
@@ -216,8 +223,8 @@ func TestB5PasswordBusinessAndNetworkFailuresRemainRetryable(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.runAll()
-			if changes != 2 || h.a.phase != PhaseAnonymous || h.a.auth.Notice != passwordChangedNotice {
-				t.Fatalf("explicit retry failed: changes=%d phase=%v notice=%q", changes, h.a.phase, h.a.auth.Notice)
+			if changes != 2 || h.a.phase != PhaseAnonymous || h.a.auth.Toast.Msg != passwordChangedNotice {
+				t.Fatalf("explicit retry failed: changes=%d phase=%v notice=%q", changes, h.a.phase, h.a.auth.Toast.Msg)
 			}
 		})
 	}
@@ -264,8 +271,8 @@ func TestB5PasswordSuccessAfterSwitchingPageStillReturnsToLogin(t *testing.T) {
 	h.a.navigate(RouteOverview)
 	jobs.runNext(t)
 	h.runAll()
-	if h.a.phase != PhaseAnonymous || h.a.auth.Notice != passwordChangedNotice {
-		t.Fatalf("same-session page switch avoided re-login: phase=%v notice=%q", h.a.phase, h.a.auth.Notice)
+	if h.a.phase != PhaseAnonymous || h.a.auth.Toast.Msg != passwordChangedNotice {
+		t.Fatalf("same-session page switch avoided re-login: phase=%v notice=%q", h.a.phase, h.a.auth.Toast.Msg)
 	}
 }
 
@@ -295,16 +302,16 @@ func TestB5LatePasswordSuccessCannotExpireNewSession(t *testing.T) {
 	jobs.jobs = []func(){newLogin}
 	jobs.runNext(t)
 	h.runAll()
-	if h.a.phase != PhaseAuthenticated || h.a.profile.UserName != "new-user" || h.a.auth.Notice != "" {
-		t.Fatalf("new session not established: phase=%v profile=%+v notice=%q", h.a.phase, h.a.profile, h.a.auth.Notice)
+	if h.a.phase != PhaseAuthenticated || h.a.profile.UserName != "new-user" || h.a.auth.Toast.Msg != "" {
+		t.Fatalf("new session not established: phase=%v profile=%+v notice=%q", h.a.phase, h.a.profile, h.a.auth.Toast.Msg)
 	}
 	jobs.jobs = []func(){oldChange, oldCleanup}
 	jobs.runNext(t) // 旧改密成功
 	h.runAll()
 	jobs.runNext(t) // 旧登出清理
 	h.runAll()
-	if h.a.phase != PhaseAuthenticated || h.a.profile.UserName != "new-user" || h.a.auth.Notice != "" {
-		t.Fatalf("late old success expired new session: phase=%v profile=%+v notice=%q", h.a.phase, h.a.profile, h.a.auth.Notice)
+	if h.a.phase != PhaseAuthenticated || h.a.profile.UserName != "new-user" || h.a.auth.Toast.Msg != "" {
+		t.Fatalf("late old success expired new session: phase=%v profile=%+v notice=%q", h.a.phase, h.a.profile, h.a.auth.Toast.Msg)
 	}
 	stored, err := h.store.Load(context.Background())
 	if err != nil || stored != h.tokens {
@@ -319,15 +326,15 @@ func b5SubscriptionData() (billing.Balance, billing.CreditSummary, []billing.Pla
 	}, Subscription: &member.Subscription{PlanCode: member.PlanCodePro, PlanName: "Pro", ExpireAt: "2026-12-09 20:00:00"}}
 	credits := billing.CreditSummary{Balance: "397.5", TotalCredits: "500", UsedCredits: "102.5", LifetimeGrantedCredits: "1500"}
 	plans := []billing.Plan{
-		{PlanCode: member.PlanCodeLite, PlanName: "Lite", Status: "active", SortOrder: 10, PriceCents: 3990, CreditsPerCycle: "100"},
-		{PlanCode: member.PlanCodeStandard, PlanName: "Standard", Status: "active", SortOrder: 20, PriceCents: 5990, CreditsPerCycle: "200"},
-		{PlanCode: member.PlanCodePro, PlanName: "Pro", Status: "active", SortOrder: 30, PriceCents: 11990, CreditsPerCycle: "500"},
-		{PlanCode: member.PlanCodeMax, PlanName: "Max", Status: "active", SortOrder: 40, PriceCents: 19990, CreditsPerCycle: "1000"},
+		{PlanID: "plan-lite", PlanCode: member.PlanCodeLite, PlanName: "Lite", Status: "active", SortOrder: 10, PriceCents: 3990, CreditsPerCycle: "100"},
+		{PlanID: "plan-standard", PlanCode: member.PlanCodeStandard, PlanName: "Standard", Status: "active", SortOrder: 20, PriceCents: 5990, CreditsPerCycle: "200"},
+		{PlanID: "plan-pro", PlanCode: member.PlanCodePro, PlanName: "Pro", Status: "active", SortOrder: 30, PriceCents: 11990, CreditsPerCycle: "500"},
+		{PlanID: "plan-max", PlanCode: member.PlanCodeMax, PlanName: "Max", Status: "active", SortOrder: 40, PriceCents: 19990, CreditsPerCycle: "1000"},
 	}
 	packs := []billing.Pack{
-		{PackName: "加油包 100", Credits: "100", PriceCents: 2500, Status: "active", SortOrder: 10},
-		{PackName: "加油包 300", Credits: "300", PriceCents: 6500, Status: "active", SortOrder: 20},
-		{PackName: "加油包 1000", Credits: "1000", PriceCents: 19900, Status: "active", SortOrder: 30},
+		{PackID: "pack-100", PackName: "加油包 100", Credits: "100", PriceCents: 2500, Kind: billing.PackKindPack, Status: "active", SortOrder: 10},
+		{PackID: "pack-300", PackName: "加油包 300", Credits: "300", PriceCents: 6500, Kind: billing.PackKindPack, Status: "active", SortOrder: 20},
+		{PackID: "pack-1000", PackName: "加油包 1000", Credits: "1000", PriceCents: 19900, Kind: billing.PackKindPack, Status: "active", SortOrder: 30},
 	}
 	return balance, credits, plans, packs
 }
@@ -353,31 +360,42 @@ func TestB5SubscriptionFourLeavesRetryLocalCtaAndLogoutReset(t *testing.T) {
 	balanceCalls, creditCalls, planCalls, packCalls = 0, 0, 0, 0
 	h.a.navigate(RouteSubscription)
 	h.runAll()
-	if balanceCalls != 1 || creditCalls != 1 || planCalls != 1 || packCalls != 1 || h.a.subscriptionModel().HasData {
-		t.Fatalf("first-leaf load wrong: calls=%d/%d/%d/%d model=%+v", balanceCalls, creditCalls, planCalls, packCalls, h.a.subscriptionModel())
+	if m := h.a.subscriptionModel(); balanceCalls != 1 || creditCalls != 1 || planCalls != 1 || packCalls != 1 || !m.HasData || m.PacksReady || m.PacksErr == nil {
+		t.Fatalf("first-leaf load wrong: calls=%d/%d/%d/%d model=%+v", balanceCalls, creditCalls, planCalls, packCalls, m)
 	}
 	if !h.tt.HasText("加油包目录加载失败") {
 		t.Fatalf("leaf error not visible: %q", h.tt.Texts())
 	}
 	failPacks = false
+	// 目录错误卡位于页面下方（会员区与方案目录仍正常渲染），先滚到底再点重试。
+	h.tt.Scroll(900, 500, 0, 4000)
+	h.tt.Frame()
 	if err := h.tt.Click("重试"); err != nil {
 		t.Fatal(err)
 	}
 	h.runAll()
-	if balanceCalls != 2 || creditCalls != 2 || planCalls != 2 || packCalls != 2 || !h.a.subscriptionModel().HasData {
+	if balanceCalls != 2 || creditCalls != 2 || planCalls != 2 || packCalls != 2 || !h.a.subscriptionModel().PacksReady {
 		t.Fatalf("retry did not reload all leaves: %d/%d/%d/%d model=%+v", balanceCalls, creditCalls, planCalls, packCalls, h.a.subscriptionModel())
 	}
 	h.tt.Scroll(900, 500, 0, 620)
 	h.tt.Frame()
+	installPaymentStub(h)
+	h.a.paymentPollDelay = time.Millisecond
 	if err := h.tt.Click("升级到 Max"); err != nil {
 		t.Fatal(err)
 	}
-	h.tt.Frame()
-	if !h.tt.HasText("支付即将开放") || h.a.subscriptionPage.view.Notice == "" {
-		t.Fatalf("pay CTA did not show local notice: %q", h.tt.Texts())
+	h.runAll()
+	payment := h.a.subscriptionPage.payment
+	if payment == nil || !h.tt.HasText("支付宝支付") {
+		t.Fatalf("pay CTA did not open payment panel: %q", h.tt.Texts())
 	}
-	if balanceCalls != 2 || creditCalls != 2 || planCalls != 2 || packCalls != 2 || h.a.phase != PhaseAuthenticated {
-		t.Fatal("local pay notice triggered IO or subscription mutation")
+	// 同步 async 下轮询链在放行期间整体结算：查询第二次到账为已支付，
+	// 轮询停止并触发四叶刷新。
+	if payment.Polling || payment.Order.PayStatus != billing.PayStatusPaid {
+		t.Fatalf("payment did not settle paid: %+v", payment)
+	}
+	if h.a.subscriptionPage.view.Toast.Msg != "支付成功，权益已到账。" {
+		t.Fatalf("arrival notice wrong: %q", h.a.subscriptionPage.view.Toast.Msg)
 	}
 	if err := h.tt.Click("账号菜单"); err != nil {
 		t.Fatal(err)
@@ -391,7 +409,7 @@ func TestB5SubscriptionFourLeavesRetryLocalCtaAndLogoutReset(t *testing.T) {
 	}
 	h.runAll()
 	p := &h.a.subscriptionPage
-	if h.a.phase != PhaseAnonymous || p.balance.Status() != StatusIdle || p.credits.Status() != StatusIdle || p.plans.Status() != StatusIdle || p.packs.Status() != StatusIdle || p.view.Notice != "" {
+	if h.a.phase != PhaseAnonymous || p.balance.Status() != StatusIdle || p.credits.Status() != StatusIdle || p.plans.Status() != StatusIdle || p.packs.Status() != StatusIdle || p.view.Toast.Msg != "" {
 		t.Fatalf("logout did not reset subscription: phase=%v page=%+v", h.a.phase, p)
 	}
 }
@@ -421,8 +439,8 @@ func TestB5SubscriptionTrialPackCtaIsDisabledAndCannotPay(t *testing.T) {
 	}
 	_ = h.tt.Click("暂不可增购") // Tester 可命中禁用控件；动作树不应触发 Pay。
 	h.tt.Frame()
-	if h.a.subscriptionPage.view.Notice != "" || h.a.phase != PhaseAuthenticated {
-		t.Fatalf("trial CTA triggered payment/session change: notice=%q phase=%v", h.a.subscriptionPage.view.Notice, h.a.phase)
+	if h.a.subscriptionPage.view.Toast.Msg != "" || h.a.phase != PhaseAuthenticated {
+		t.Fatalf("trial CTA triggered payment/session change: notice=%q phase=%v", h.a.subscriptionPage.view.Toast.Msg, h.a.phase)
 	}
 }
 
@@ -474,8 +492,8 @@ func TestB5SubscriptionRefreshPublishesOnceWithPerLeafErrors(t *testing.T) {
 		}
 	}
 	model := h.a.subscriptionModel()
-	if model.Err == nil || !strings.Contains(model.Err.Error(), "加油包目录加载失败") {
-		t.Fatalf("per-leaf error not surfaced: %v", model.Err)
+	if model.PacksErr == nil || !strings.Contains(model.PacksErr.Error(), "加油包目录加载失败") {
+		t.Fatalf("per-leaf error not surfaced: %v", model.PacksErr)
 	}
 	// 四叶都保留有成功数据时整体仍展示数据 + 叶错误条，而非整页错误态。
 	if !model.HasData {

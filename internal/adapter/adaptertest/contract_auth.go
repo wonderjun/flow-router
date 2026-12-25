@@ -65,6 +65,21 @@ func checkUnauth(t *testing.T, gw ports.Gateway, ctx context.Context) {
 	} else {
 		t.Fatal("Models: want 错误, got nil")
 	}
+	if _, err := gw.CreateOrder(ctx, billing.CreateOrderInput{OrderType: billing.OrderTypeNew, PlanID: "plan-lite"}); err != nil {
+		requireUnauthenticated(t, err)
+	} else {
+		t.Fatal("CreateOrder: want 错误, got nil")
+	}
+	if _, err := gw.CreateOrderPayment(ctx, "order-00001"); err != nil {
+		requireUnauthenticated(t, err)
+	} else {
+		t.Fatal("CreateOrderPayment: want 错误, got nil")
+	}
+	if _, err := gw.Order(ctx, "order-00001"); err != nil {
+		requireUnauthenticated(t, err)
+	} else {
+		t.Fatal("Order: want 错误, got nil")
+	}
 }
 
 // testWrongPassword 密码错误是业务错误而非未登录类。

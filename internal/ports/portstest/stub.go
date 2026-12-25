@@ -30,11 +30,14 @@ type GatewayStub struct {
 	MeFunc               func(ctx context.Context) (member.Profile, error)
 	ChangePasswordFunc   func(ctx context.Context, in member.ChangePasswordInput) error
 
-	BalanceFunc func(ctx context.Context) (billing.Balance, error)
-	CreditsFunc func(ctx context.Context) (billing.CreditSummary, error)
-	UsageFunc   func(ctx context.Context, q billing.UsageQuery) (billing.Page[billing.UsageRecord], error)
-	PlansFunc   func(ctx context.Context) ([]billing.Plan, error)
-	PacksFunc   func(ctx context.Context) ([]billing.Pack, error)
+	BalanceFunc            func(ctx context.Context) (billing.Balance, error)
+	CreditsFunc            func(ctx context.Context) (billing.CreditSummary, error)
+	UsageFunc              func(ctx context.Context, q billing.UsageQuery) (billing.Page[billing.UsageRecord], error)
+	PlansFunc              func(ctx context.Context) ([]billing.Plan, error)
+	PacksFunc              func(ctx context.Context) ([]billing.Pack, error)
+	CreateOrderFunc        func(ctx context.Context, in billing.CreateOrderInput) (billing.Order, error)
+	CreateOrderPaymentFunc func(ctx context.Context, orderID string) (billing.PaymentCheckout, error)
+	OrderFunc              func(ctx context.Context, orderID string) (billing.Order, error)
 
 	ListKeysFunc  func(ctx context.Context) ([]apikey.Key, error)
 	CreateKeyFunc func(ctx context.Context, in apikey.CreateInput) (apikey.Key, string, error)
@@ -126,6 +129,27 @@ func (s *GatewayStub) Packs(ctx context.Context) ([]billing.Pack, error) {
 		return nil, nil
 	}
 	return s.PacksFunc(ctx)
+}
+
+func (s *GatewayStub) CreateOrder(ctx context.Context, in billing.CreateOrderInput) (billing.Order, error) {
+	if s.CreateOrderFunc == nil {
+		return billing.Order{}, nil
+	}
+	return s.CreateOrderFunc(ctx, in)
+}
+
+func (s *GatewayStub) CreateOrderPayment(ctx context.Context, orderID string) (billing.PaymentCheckout, error) {
+	if s.CreateOrderPaymentFunc == nil {
+		return billing.PaymentCheckout{}, nil
+	}
+	return s.CreateOrderPaymentFunc(ctx, orderID)
+}
+
+func (s *GatewayStub) Order(ctx context.Context, orderID string) (billing.Order, error) {
+	if s.OrderFunc == nil {
+		return billing.Order{}, nil
+	}
+	return s.OrderFunc(ctx, orderID)
 }
 
 func (s *GatewayStub) List(ctx context.Context) ([]apikey.Key, error) {

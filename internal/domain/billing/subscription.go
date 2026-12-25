@@ -2,6 +2,7 @@ package billing
 
 import (
 	"sort"
+	"time"
 
 	"flow-router/internal/domain/member"
 )
@@ -23,7 +24,9 @@ type SubscriptionPack struct {
 
 // ResolveSubscriptionPlans 按成员契约过滤、排序并解析方案卡状态。目录为空时
 // 返回空列表，不以本地兜底价格冒充可支付方案；试用 free 档也不是支付方案。
-func ResolveSubscriptionPlans(remote []Plan, ent *member.Entitlement) []SubscriptionPlan {
+// 当前档位只认「生效中的付费订阅」：到期付费档（网关保留 planCode 身份）按
+// 无订阅处理，各档走新购而非升级。
+func ResolveSubscriptionPlans(remote []Plan, ent *member.Entitlement, now time.Time) []SubscriptionPlan {
 	plans := make([]Plan, 0, len(remote))
 	for _, plan := range remote {
 		if plan.Status != "active" || !paidPlanCode(plan.PlanCode) {
@@ -34,7 +37,7 @@ func ResolveSubscriptionPlans(remote []Plan, ent *member.Entitlement) []Subscrip
 	sort.SliceStable(plans, func(i, j int) bool { return plans[i].SortOrder < plans[j].SortOrder })
 	views := MapRemotePlans(plans)
 	currentCode := member.PlanCodeFree
-	if ent != nil {
+	if member.HasActivePaidSubscription(ent, now) {
 		currentCode = ent.PlanCode
 	}
 	currentIndex := -1
@@ -58,7 +61,9 @@ func ResolveSubscriptionPlans(remote []Plan, ent *member.Entitlement) []Subscrip
 	return out
 }
 
-// ResolveSubscriptionPacks 映射加油包目录，并用 CanFeature 判定增购权限。
+// ResolveSubscriptionPacks 映射加油包/余额充值目录并判定购买权限：普通加油包
+// 需要 pack_purchase 权益（与积分余额无关）；余额充值（kind=recharge）对任何
+// 登录用户开放。
 func ResolveSubscriptionPacks(remote []Pack, in member.EntitlementInput) []SubscriptionPack {
 	packs := make([]Pack, 0, len(remote))
 	for _, pack := range remote {
@@ -71,9 +76,22 @@ func ResolveSubscriptionPacks(remote []Pack, in member.EntitlementInput) []Subsc
 	allowed := member.CanFeature(in, member.FeaturePackPurchase)
 	out := make([]SubscriptionPack, 0, len(views))
 	for _, pack := range views {
+		if pack.Kind == PackKindRecharge {
+			purchasable := in.IsAuthenticated
+			label := "登录后可充值"
+			if purchasable {
+				label = "充值"
+			}
+			out = append(out, SubscriptionPack{
+				PackView:    pack,
+				CtaLabel:    label,
+				Purchasable: purchasable,
+			})
+			continue
+		}
 		label := "暂不可增购"
 		if allowed {
-			label = "增购 " + pack.Name
+			label = "增购"
 		}
 		out = append(out, SubscriptionPack{
 			PackView:    pack,

@@ -99,8 +99,10 @@ func safeTransportCause(ctx context.Context, _ error) error {
 	return errors.New("gateway transport failed")
 }
 
+// unavailable 把网关响应无法按契约解码/校验的原因包成不可用错误；网络传输
+// 失败与非 2xx 分别用 ports.NewUnavailableError / ports.NewStatusError。
 func unavailable(reason string) error {
-	return ports.NewUnavailableError(errors.New(reason))
+	return ports.NewProtocolError(reason)
 }
 
 func intQuery(values map[string]int) url.Values {

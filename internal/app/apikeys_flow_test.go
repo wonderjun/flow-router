@@ -187,7 +187,7 @@ func TestB4CreateValidationSingleSubmitAndOneTimeSecret(t *testing.T) {
 	h.a.system = &portstest.SystemStub{WriteClipboardFunc: func(text string) error { copied = text; return nil }}
 	h.a.copyAPIKeySecret()
 	h.runAll()
-	if copied != secret || strings.Contains(h.a.apiKeyPage.view.Notice, secret) {
+	if copied != secret || strings.Contains(h.a.apiKeyPage.view.Toast.Msg, secret) {
 		t.Fatal("clipboard copy must be explicit and notice must not contain secret")
 	}
 	h.a.closeAPIKeySecret()
@@ -455,9 +455,10 @@ func TestB4SyncNavigationPassesOnlyKeyID(t *testing.T) {
 	h.a.keyVault = vault
 	h.a.probeAgentSyncSecret("key-1", true)
 	h.runAll()
-	reqs, _, _ := b6BuildRequests(h.a, true)
-	if !h.a.agentSyncPage.secretAvail["key-1"] || reqs[0].APIKey != "" {
-		t.Fatal("render projection must use probed availability cache and keep APIKey empty")
+	// 开关流水线不在主线程构造请求：明文只在后台闭包注入，选择校验结构体根本没有 APIKey 字段。
+	_, hint, ok := h.a.buildAgentSyncSelection(true)
+	if !h.a.agentSyncPage.secretAvail["key-1"] || !ok {
+		t.Fatalf("render projection must use probed availability cache: valid=%v hint=%q", ok, hint)
 	}
 	if strings.Contains(strings.Join(h.tt.Texts(), " "), "fk-vault-source-for-agent-sync") {
 		t.Fatal("vault secret leaked into page texts")

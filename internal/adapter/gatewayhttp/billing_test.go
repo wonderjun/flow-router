@@ -41,7 +41,7 @@ func TestBillingEndpointMapping(t *testing.T) {
 		case "/api/v1/billing/plans":
 			assertPublicGet(t, r)
 			writeSuccess(t, w, []any{map[string]any{
-				"planId": "p1", "planCode": "lite", "planName": "Lite", "priceCents": 990,
+				"planId": "p1", "planCode": "lite", "planName": "Lite", "priceCents": 990, "feeCents": 59,
 				"creditsPerCycle": "100", "description": "desc", "features": []string{"feature"},
 				"entitlement": map[string]any{"features": map[string]any{}, "limits": map[string]any{"rpm": 60}},
 				"recommended": true, "status": "active", "sortOrder": 1,
@@ -49,7 +49,7 @@ func TestBillingEndpointMapping(t *testing.T) {
 		case "/api/v1/billing/packs":
 			assertPublicGet(t, r)
 			writeSuccess(t, w, []any{map[string]any{
-				"packId": "pack1", "packName": "Pack", "credits": "50", "priceCents": 500, "status": "active", "sortOrder": 1,
+				"packId": "pack1", "packName": "Pack", "credits": "50", "priceCents": 500, "feeCents": 30, "status": "active", "sortOrder": 1,
 			}})
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
@@ -66,11 +66,11 @@ func TestBillingEndpointMapping(t *testing.T) {
 		t.Fatalf("Credits = %+v, %v", summary, err)
 	}
 	plans, err := gateway.Plans(ctx)
-	if err != nil || len(plans) != 1 || plans[0].PlanCode != "lite" {
+	if err != nil || len(plans) != 1 || plans[0].PlanCode != "lite" || plans[0].FeeCents != 59 {
 		t.Fatalf("Plans = %+v, %v", plans, err)
 	}
 	packs, err := gateway.Packs(ctx)
-	if err != nil || len(packs) != 1 || packs[0].Credits != "50" {
+	if err != nil || len(packs) != 1 || packs[0].Credits != "50" || packs[0].FeeCents != 30 {
 		t.Fatalf("Packs = %+v, %v", packs, err)
 	}
 }

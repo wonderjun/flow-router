@@ -164,14 +164,14 @@ func seedPlans() []billing.Plan {
 		display    []string
 		rec        bool
 	}{
-		{member.PlanCodeLite, "Lite", 3990, 100, 1, "适合体验 FlowCloud 与轻度日常对话",
-			[]string{"全部功能免费开放", "每周期到账 100 积分", "AI 生图能力", "可购积分加油包"}, false},
-		{member.PlanCodeStandard, "Standard", 5990, 200, 2, "适合日常对话、开发辅助与偶尔的 Agent 任务",
-			[]string{"全部功能免费开放", "每周期到账 200 积分", "AI 生图能力", "可购积分加油包"}, false},
-		{member.PlanCodePro, "Pro", 11990, 500, 3, "适合高频开发工作流与密集 Agent 任务",
-			[]string{"全部功能免费开放", "每周期到账 500 积分", "AI 生图能力", "可购积分加油包"}, true},
-		{member.PlanCodeMax, "Max", 19990, 1000, 4, "适合重度使用与更高额度的长期工作流",
-			[]string{"全部功能免费开放", "每周期到账 1000 积分", "AI 生图能力", "可购积分加油包"}, false},
+		{member.PlanCodeLite, "Lite", 3990, 210, 1, "适合体验 FlowCloud 与轻度日常对话",
+			[]string{"全部功能免费开放", "每周期到账 210 积分", "AI 生图能力", "可购积分加油包"}, false},
+		{member.PlanCodeStandard, "Standard", 5990, 320, 2, "适合日常对话、开发辅助与偶尔的 Agent 任务",
+			[]string{"全部功能免费开放", "每周期到账 320 积分", "AI 生图能力", "可购积分加油包"}, false},
+		{member.PlanCodePro, "Pro", 11990, 650, 3, "适合高频开发工作流与密集 Agent 任务",
+			[]string{"全部功能免费开放", "每周期到账 650 积分", "AI 生图能力", "可购积分加油包"}, true},
+		{member.PlanCodeMax, "Max", 19990, 1200, 4, "适合重度使用与更高额度的长期工作流",
+			[]string{"全部功能免费开放", "每周期到账 1200 积分", "AI 生图能力", "可购积分加油包"}, false},
 	}
 	plans := make([]billing.Plan, 0, len(paid))
 	for _, s := range paid {
@@ -195,12 +195,14 @@ func seedPlans() []billing.Plan {
 	return plans
 }
 
-// seedPacks 三个增购积分包（与网关 defaultPacks 一致）。
+// seedPacks 三个增购积分包（与网关 defaultPacks 一致）与一个余额充值条目
+// （kind=recharge，对任何登录用户开放，不受 pack_purchase 权益限制）。
 func seedPacks() []billing.Pack {
 	return []billing.Pack{
-		{PackID: "pack-100", PackName: "加油包 100", Credits: "100", PriceCents: 2500, Status: "active", SortOrder: 1},
-		{PackID: "pack-300", PackName: "加油包 300", Credits: "300", PriceCents: 6500, Status: "active", SortOrder: 2},
-		{PackID: "pack-1000", PackName: "加油包 1000", Credits: "1000", PriceCents: 19900, Status: "active", SortOrder: 3},
+		{PackID: "pack-100", PackName: "加油包 100", Credits: "100", PriceCents: 1950, Kind: billing.PackKindPack, Status: "active", SortOrder: 1},
+		{PackID: "pack-300", PackName: "加油包 300", Credits: "300", PriceCents: 5800, Kind: billing.PackKindPack, Status: "active", SortOrder: 2},
+		{PackID: "pack-1000", PackName: "加油包 1000", Credits: "1000", PriceCents: 19200, Kind: billing.PackKindPack, Status: "active", SortOrder: 3},
+		{PackID: "recharge-30", PackName: "余额充值 ¥30", Credits: "150", PriceCents: 3000, Kind: billing.PackKindRecharge, Status: "active", SortOrder: 4},
 	}
 }
 

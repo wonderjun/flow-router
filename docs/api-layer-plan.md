@@ -13,7 +13,15 @@
   分类在这里完成；刷新、单飞、先 Save 再重试仍只由 app 负责。
 - 请求体/响应体分别限制为 1 MiB / 4 MiB，单次 HTTP 预算 30 秒；不跟随
   redirect，不在适配器内重试，尤其不自动重试写操作。
-- 支付未集成，不创建订单或改变订阅。Agent 同步在 live 写 jushu/workbuddy/codex
+- 支付经 `Billing.CreateOrder/CreateOrderPayment/Order` 三个端口接入：创建订单
+  金额取目录价，发起支付返回收银台链接/二维码/过期时刻/serverTime（app 用
+  serverTime 校时对齐过期倒计时），app 按 3s 轮询订单到账并刷新余额/积分/权益；
+  写操作不重试，demo 由 fake 模拟（查询第二次起返回已支付并幂等结算 —— 订阅
+  类替换订阅+周期积分、加油包/充值积分落入批次，余额与 entitlement 真实变化）。
+  余额充值支持 ¥10–¥10,000 整数元自定义金额：orderType 5 传 `amountCents`（须整百，
+  packId 可不传），越界/非整百业务错误 3037「充值金额非法，最低 10 元」，积分按
+  最低价在售充值条目费率换算。
+  Agent 同步在 live 写 jushu/workbuddy/codex
   全局配置（明文只来自本机 `KeyVault`），demo 写 `<用户数据目录>/agent-home/`。
 
 **当前工作树状态**：`main.go` 已接入默认 live / 显式 demo 装配，
@@ -63,7 +71,10 @@ schema；它说明客户端契约，不等于已通过真实环境端到端验�
 | `Billing.Credits` | GET | `/api/v1/billing/credits` | → `CreditSummaryResponse` |
 | `Billing.Usage` | GET | `/api/v1/billing/usage?currentPage&pageSize&startTime&endTime` | → 分页 `UsageItem[]`；**单页上限 100**（见 §2.1） |
 | `Billing.Plans` | GET | `/api/v1/billing/plans` | → `PlanItem[]` |
-| `Billing.Packs` | GET | `/api/v1/billing/packs` | → `PackItem[]` |
+| `Billing.Packs` | GET | `/api/v1/billing/packs` | → `PackItem[]`（`kind`：`pack`/缺省为加油包，`recharge` 为余额充值） |
+| `Billing.CreateOrder` | POST | `/api/v1/billing/order` | `{orderType:1|2|3|4|5, planId?, packId?, amountCents?}`（1/2/3 订阅类传 planId，4 加油包/5 余额充值传 packId；orderType 5 传 `amountCents > 0` 为整数元自定义金额充值（分，须整百，范围 1000–1,000,000 即 ¥10–¥10,000），packId 可不传，越界/非整百业务错误 3037「充值金额非法，最低 10 元」，积分按最低价在售充值 SKU 费率换算）→ `{orderId, orderType, planId?, packId?, amountCents, payStatus:"pending", createdAt}` |
+| `Billing.CreateOrderPayment` | POST | `/api/v1/billing/order/:orderId/pay` | → `{orderId, orderType, amountCents, payUrl, payQrcodeUrl, payExpireAt, serverTime}`；业务错误如 3033 支付渠道未配置、3036 订单不可支付 |
+| `Billing.Order` | GET | `/api/v1/billing/order/:orderId` | → `{orderId, orderType, planId?, packId?, amountCents, payStatus:"pending"\|"paid"\|"failed", payChannel, channelStatus, payUrl?, payQrcodeUrl?, payExpireAt?, paidAt?, createdAt}` |
 | `APIKeys.List` | GET | `/api/v1/apikey/list?currentPage&pageSize` | → 分页 `ApiKeyItem[]`；适配器按 100 条/页聚合，最多 10,000 条 |
 | `APIKeys.Create` | POST | `/api/v1/apikey/create` | `{name, description, creditLimit?, expireAt?, platformGroupIds}` → `ApiKeyCreateResponse`（`apiKey` 明文仅本次） |
 | `APIKeys.Update` | PUT | `/api/v1/apikey/update/:keyId` | 指针字段仅在非 nil 时携带 → 空；端口只返回 `error`，app 成功后刷新列表 |
@@ -119,32 +130,33 @@ schema；它说明客户端契约，不等于已通过真实环境端到端验�
    契约桩或隔离测试网关，不能拿真实用户凭据或真实 home 下的 Agent 目录做测试。
    写操作契约须确认适配器零重试，Update 只返回 error，列表刷新由 app 负责。
 7. **[已接线，真实 home 端到端待人工验证]** `AgentTarget` 已由
-   `internal/adapter/agentcfg` 实现并在 `main.go` 装配：live 写三家全局配置，
-   demo 写 `<用户数据目录>/agent-home/`。支付仍不接入订单/订阅变更。
+   `internal/adapter/agentcfg` 实现并在 `main.go` 装配：live 写 8 个 Agent 的全局配置，
+   demo 写 `<用户数据目录>/agent-home/`。
+8. **[已接线]** 支付订单三端点（CreateOrder/CreateOrderPayment/Order）已实现
+   于 `gatewayhttp` 与 `fake`；订单契约 `adaptertest.RunOrdersPaymentContract`
+   在 fake 与本地 HTTP 夹具上双跑通过。真实网关端到端待验证。
 
 ## 4. 未集成边界与后续确认
 
-1. **Agent 同步真实全局配置契约。** 适配器实现单目标 `Inspect/Plan/Apply`、冲突预览、
-   revision 两段重读校验、哈希所有权与 `.bak` 备份。页面上 `jushu`/`workbuddy`/`codex`
-   以复选框多选（首次进入默认只勾 `jushu`，可全部取消并提示「请选择至少一个目标 Agent。」、
-   禁用预览/写入）；多选只在 app 与 view 层编排，每个选中目标独立 Inspect（互不影响），
-   一次「生成预览」在一次后台 IO 内为每个选中目标分别 Plan（单目标失败只在该目标块报错，
-   其余仍可写入），一次确认弹窗列出将写入与跳过的目标后，在一次后台 IO 内按
-   `jushu → workbuddy → codex` 顺序逐个 Apply。冲突项须逐目标勾选 `allowOverwrite`，
-   未勾选覆盖的冲突目标本次跳过（记 `skipped`）；某个目标写入失败不回滚已成功目标、不自动
-   重试、不中断后续目标，逐目标在各自块展示已写入/失败/跳过结果，每个成功目标各记一条会话
-   历史（上限 20），全部成功提示「同步完成。」、有失败或跳过提示「部分 Agent 未写入，详见各 Agent 结果。」。
-   明文只由 app 在 Plan/Apply 的后台闭包中从本机 `KeyVault.Get` 读取一次并经各请求副本的
+1. **Agent 同步真实全局配置契约。** 适配器实现单目标 `Inspect/Plan/Apply`、冲突裁决、
+   revision 两段重读校验、哈希所有权与 `.bak` 备份。页面为 8 个 Agent 每行一个开关，
+   开关态由 `~/.flow-router/agent-sync.json` 的连接记录派生；进页一次后台 IO 覆盖全部目标
+   Inspect（互不影响）并同批读取连接记录。打开开关即一次后台流水线：读明文 → Plan →
+   空预览短路/冲突阻断（勾选该行「允许覆盖未托管配置项」后重开可替换）→ Apply →
+   登记连接记录；关闭只要求登录态（不校验密钥/模型/明文、不读保险库），以 `Models=nil` 空明文
+   执行且只产生删除，移除仍托管条目并删除连接记录。
+   没有预览弹窗、确认弹窗与会话历史；plan/apply 失败行内显示「写入失败，未自动重试：…」、
+   持久化失败单独提示，不重试。任一写入/检查进行中其余开关禁用；已提交的写入不因离页取消。
+   明文只由 app 在开关流水线的后台闭包中从本机 `KeyVault.Get` 读取一次并经
    `AgentSyncRequest.APIKey` 传入，适配器只写入目标配置
    及旧配置备份，绝不回读网关推导明文，也不得写进 `state.json`（只存哈希）、日志、
-   预览摘要字段或 history/notice/opErr。Plan 预览附带将写入文件的原文（与写入内容逐字节一致，
-   含 apiKey 明文），仅在本机预览弹窗中按 Agent / 文件展示；明文不得进入 State、history、notice、
-   opErr 与日志（`Files[].Content` 及该弹窗渲染文本除外，弹窗可由「查看配置」重开、选择变化或离页关闭）。本机无密文的 Key 默认拒绝预览/写入并提示「该密钥明文不在
+   连接记录文件或行内错误/notice/opErr。Plan 返回的 `Files[].Content` 原文只在同一后台闭包
+   内消费，绝不写回主线程。本机无密文的 Key 行内报错「该密钥明文不在
    本机，无法同步到 Agent」；用户可在本页补录明文，经 `saveAgentSyncSecret` 校验
    `KeyPrefix` 前缀后在后台 `KeyVault.Put` 写入保险库（明文不进主线程状态），网关
-   不再回传明文。jushu/workbuddy/codex 的格式、冲突单元与 codex 文本级逐字节保留规则
+   不再回传明文。各 Agent 的格式、冲突单元与 codex 文本级逐字节保留规则
    以 `docs/architecture.md` §10 为准；demo 用 `agent-home` 与 fake origin 隔离。
-   自动化测试只用临时目录与 `portstest` 桩，live 真实 `$HOME` 与真实三家客户端
+   自动化测试只用临时目录与 `portstest` 桩，live 真实 `$HOME` 与真实客户端
    加载配置尚未做端到端验收。
 2. **按日聚合仍由客户端完成。** 当前用户侧 `billing/controller.go` 只有
    `/billing/usage` 明细分页，没有按日聚合路由；总览逐日曲线由

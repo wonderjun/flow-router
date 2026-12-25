@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -36,9 +35,8 @@ func (c *agentIOCancel) stop() {
 
 // runAgentSyncIO 将本地端口调用绑定 epoch + 请求代次。work 只写自己的局部
 // 变量；done 是唯一能把结果写回 App 的回调，且在 dispatcher 真正执行时复核。
-// 已经提交的 Apply 不因离页取消，applySeq 则保证返回页不能并发第二次写。
-// 多目标批次（Inspect/Plan/Apply）共享同一个有界预算（portCallTimeout）：
-// 前面的目标耗尽预算时，本批剩余目标以超时错误结束，不会另开预算。
+// 页面写入是全局单任务：任一写入/Inspect 进行中其余开关禁用（行内错误仍逐行
+// 显示），已提交的写入不因离页取消。
 func (a *App) runAgentSyncIO(kind agentsync.Busy, work func(context.Context) (any, error), done func(any, error)) {
 	p := &a.agentSyncPage
 	a.agentIOCancel.stop()
@@ -87,7 +85,7 @@ func (a *App) cancelAgentSyncIO() {
 	a.agentIOCancel.stop()
 }
 
-// 目标 Inspect/Plan/Apply 生命周期：均在一次后台 IO 内按顺序处理多个选中目标。
+// 目标 Inspect 生命周期：一次后台 IO 覆盖全部 Agent，逐目标独立记录失败。
 
 type agentInspectOutcome struct {
 	agent  int
@@ -95,38 +93,40 @@ type agentInspectOutcome struct {
 	err    error
 }
 
-type agentApplyItem struct {
-	agent     int
-	req       ports.AgentSyncRequest
-	revision  string
-	overwrite bool
+// inspectOutcome 是一次 Inspect（+ 可选连接记录读取）后台 IO 的载荷。
+type inspectOutcome struct {
+	targets   []agentInspectOutcome
+	conns     []ports.AgentConnection
+	connErr   error
+	loadConns bool
 }
 
-type agentApplyOutcome struct {
-	agent  int
-	result ports.AgentSyncResult
-	err    error
-}
-
-func (a *App) inspectAgentTargets() {
+// inspectAgentTargets 一次后台 IO 覆盖全部 Agent（逐目标独立记录失败）；
+// loadConns 为 true 时同批读取连接记录（进入页面/显式刷新），写入完成后的
+// 补读传 false —— 内存中的连接记录已由写入路径推进，不重新读盘。
+func (a *App) inspectAgentTargets(loadConns bool) {
 	p := &a.agentSyncPage
-	if a.profile.UserID == "" || a.agentTarget == nil || pBusy(p) || p.applying {
+	if a.profile.UserID == "" || a.agentTarget == nil || pBusy(p) {
 		return
 	}
-	agents := slices.Clone(p.view.Agents)
-	if len(agents) == 0 {
-		return
+	agents := make([]int, 0, len(ports.AgentOrder))
+	for i := range ports.AgentOrder {
+		agents = append(agents, i)
+		p.agentSyncTarget(i).inspect = Loaded[ports.AgentTargetStatus]{status: StatusLoading}
 	}
-	for _, agent := range agents {
-		p.agentSyncTarget(agent).inspect = Loaded[ports.AgentTargetStatus]{status: StatusLoading}
-	}
-	userID, target := a.profile.UserID, a.agentTarget
+	userID, target, conns := a.profile.UserID, a.agentTarget, a.agentConnections
+	loadConns = loadConns && conns != nil
+	mut := p.connMut
 	a.runAgentSyncIO(agentsync.BusyInspecting, func(ctx context.Context) (any, error) {
-		out := make([]agentInspectOutcome, 0, len(agents))
+		out := inspectOutcome{targets: make([]agentInspectOutcome, 0, len(agents)), loadConns: loadConns}
 		for _, agent := range agents {
 			kind, _ := agentKindForIndex(agent)
 			status, err := target.Inspect(ctx, ports.AgentLocation{UserID: userID, Agent: kind})
-			out = append(out, agentInspectOutcome{agent: agent, status: status, err: err})
+			out.targets = append(out.targets, agentInspectOutcome{agent: agent, status: status, err: err})
+		}
+		if loadConns {
+			loaded, err := conns.Load(ctx)
+			out.conns, out.connErr = loaded, err
 		}
 		return out, nil
 	}, func(value any, err error) {
@@ -138,8 +138,8 @@ func (a *App) inspectAgentTargets() {
 			}
 			return
 		}
-		outcomes, _ := value.([]agentInspectOutcome)
-		for _, oc := range outcomes {
+		outcome, _ := value.(inspectOutcome)
+		for _, oc := range outcome.targets {
 			t := p.targets[oc.agent]
 			if t == nil {
 				continue
@@ -150,13 +150,32 @@ func (a *App) inspectAgentTargets() {
 				t.inspect = Loaded[ports.AgentTargetStatus]{status: StatusReady, data: oc.status, settled: true}
 			}
 		}
+		if !outcome.loadConns || mut != p.connMut {
+			return // 已有开关写入推进了连接状态，丢弃过期读取。
+		}
+		if outcome.connErr != nil {
+			if p.opErr == "" {
+				// 严格校验错误自带「开关状态文件损坏：」前缀，不再叠加。
+				msg := ports.ErrorMessage(outcome.connErr)
+				if !strings.HasPrefix(msg, "开关状态文件损坏") {
+					msg = "开关状态读取失败：" + msg
+				}
+				p.opErr = msg
+			}
+			return
+		}
+		p.connections = make(map[ports.AgentKind]ports.AgentConnection, len(outcome.conns))
+		for _, conn := range outcome.conns {
+			p.connections[conn.Agent] = conn
+		}
+		p.connLoaded = true
 	})
 }
 
 func (a *App) needsAgentSyncInspect() bool {
 	p := &a.agentSyncPage
-	for _, agent := range p.view.Agents {
-		if t := p.targets[agent]; t == nil || t.inspect.Status() == StatusIdle {
+	for i := range ports.AgentOrder {
+		if t := p.targets[i]; t == nil || t.inspect.Status() == StatusIdle {
 			return true
 		}
 	}
@@ -172,22 +191,33 @@ func (a *App) invalidateAgentSyncTargets() {
 		t.inspect = Loaded[ports.AgentTargetStatus]{}
 	}
 	if a.activeRoute == RouteAgentSync {
-		a.inspectAgentTargets()
+		a.inspectAgentTargets(false)
 	}
 }
 
+// 开关写入流水线：打开/关闭各是一次后台 IO ——
+// 读明文 → Plan → 冲突裁决/空预览短路 → Apply → 连接记录持久化。明文只在
+// 该后台闭包里出现，行内状态、连接记录与提示文案永不携带明文。
+
+const (
+	agentSyncNoModelsHint     = "接入开关需要至少选择一个模型。"
+	agentSyncOverwriteHint    = "存在未托管冲突项：勾选「允许覆盖未托管配置项」后重新打开开关。"
+	agentSyncConnStoreMissing = "开关状态存储未装配，无法接入 Agent。"
+)
+
+// agentSyncSelection 是当前密钥与模型选择的校验结果（不含明文）。
 type agentSyncSelection struct {
 	userID string
 	keyID  string
 	models []catalog.Model
 }
 
-// buildAgentSyncSelection 校验登录态、密钥、授权、模型与（可选的）明文可用性；
-// 不绑定单个目标 Agent，因此空模型选择在密钥合法时仍放行，由逐目标规则决定跳过。
+// buildAgentSyncSelection 校验登录态、密钥、授权、模型 ID 与（可选的）明文
+// 可用性；密钥合法时放行空模型选择，由开关动作按打开/关闭各自裁决。
 func (a *App) buildAgentSyncSelection(gateSecret bool) (agentSyncSelection, string, bool) {
 	p := &a.agentSyncPage
 	if a.profile.UserID == "" {
-		return agentSyncSelection{}, "当前用户或目标 Agent 无效，无法同步。", false
+		return agentSyncSelection{}, "当前用户无效，无法同步。", false
 	}
 	if a.phase != PhaseAuthenticated || p.data.Status() != StatusReady {
 		return agentSyncSelection{}, "密钥元数据与模型目录尚未就绪。", false
@@ -228,321 +258,250 @@ func (a *App) buildAgentSyncSelection(gateSecret bool) (agentSyncSelection, stri
 			return agentSyncSelection{}, agentSyncMissingSecretHint, false
 		}
 	}
-	if len(selected) == 0 {
-		return sel, "未选择模型：预览将列出并清空已有托管项，请逐项核对后确认。", true
-	}
 	return sel, "", true
 }
 
-// buildAgentSyncRequests 为每个选中的目标 Agent 生成独立请求；APIKey 恒为空。
-func (a *App) buildAgentSyncRequests(sel agentSyncSelection) (map[int]ports.AgentSyncRequest, string, bool) {
-	p := &a.agentSyncPage
-	if len(p.view.Agents) == 0 {
-		return nil, "请选择至少一个目标 Agent。", false
-	}
-	if sel.userID == "" {
-		return nil, "当前用户或目标 Agent 无效，无法同步。", false
-	}
-	reqs := make(map[int]ports.AgentSyncRequest, len(p.view.Agents))
-	for _, agent := range p.view.Agents {
-		kind, ok := agentKindForIndex(agent)
-		if !ok {
-			return nil, "当前用户或目标 Agent 无效，无法同步。", false
-		}
-		reqs[agent] = ports.AgentSyncRequest{
-			Location: ports.AgentLocation{UserID: sel.userID, Agent: kind},
-			KeyID:    sel.keyID,
-			Models:   slices.Clone(sel.models),
-		}
-	}
-	if len(sel.models) == 0 {
-		return reqs, "未选择模型：预览将列出并清空已有托管项，请逐项核对后确认。", true
-	}
-	return reqs, "", true
+// agentToggleOutcome 是开关后台 IO 的逐行结果；errSave/errRemove 表示配置
+// 已写入/已移除但连接记录持久化失败。
+type agentToggleOutcome struct {
+	previewEmpty bool
+	applied      bool
+	previewPath  string
+	path         string
+	backupPath   string
+	added        int
+	updated      int
+	removed      int
+	conflicts    []string
+	planErr      error
+	applyErr     error
+	errSave      error
+	errRemove    error
 }
 
-func agentSyncTargetPlannable(t *agentSyncTarget, modelCount int) bool {
-	if modelCount > 0 {
-		return true
-	}
-	return t != nil && t.inspect.Status() == StatusReady && t.inspect.data.Exists
-}
-
-func (a *App) confirmAgentSyncApply() {
+// toggleAgentSyncAgent 是行开关主线程动作：前置校验失败在行内红字提示且
+// 开关保持关闭/打开（连接记录不变）；通过后启动一次后台写入。
+func (a *App) toggleAgentSyncAgent(agent int, on bool) {
 	p := &a.agentSyncPage
-	if !a.agentSyncCanApply() || !p.view.ConfirmOpen || p.applying {
+	if a.phase != PhaseAuthenticated || a.activeRoute != RouteAgentSync {
 		return
 	}
-	sel, _, selOK := a.buildAgentSyncSelection(true)
-	reqs, _, reqOK := a.buildAgentSyncRequests(sel)
-	if !selOK || !reqOK || !agentSyncRequestsMatch(p, reqs) {
-		a.invalidateAgentSyncSelection()
-		p.opErr = "密钥、授权或模型选择已变化，请重新预览。"
+	kind, ok := agentKindForIndex(agent)
+	if !ok {
 		return
 	}
-	items := make([]agentApplyItem, 0, len(p.view.Agents))
-	for _, agent := range p.view.Agents {
-		t := p.targets[agent]
-		if t == nil || t.preview == nil {
-			continue // 无预览目标保留其 Plan 失败原因，不进入写入列表。
-		}
-		t.err, t.skipped, t.result = "", "", nil
-		if len(t.preview.Conflicts) > 0 && !p.view.Overwrite[agent] {
-			t.skipped = "存在未托管冲突项且未勾选覆盖，本次未写入。"
-			continue
-		}
-		if agentsync.PreviewEmpty(t.preview) {
-			continue
-		}
-		overwrite := len(t.preview.Conflicts) > 0 && p.view.Overwrite[agent]
-		items = append(items, agentApplyItem{agent: agent, req: reqs[agent], revision: t.preview.Revision, overwrite: overwrite})
-	}
-	p.applySeq++
-	seq := p.applySeq
-	p.applying = true
+	// 每次拨动开关都从干净的消息开始：同一条错误再次出现时 Toast 会重新弹出。
 	p.opErr, p.notice = "", ""
-	vault, target, keyID := a.keyVault, a.agentTarget, sel.keyID
+	t := p.agentSyncTarget(agent)
+	connected := false
+	if _, ok := p.connections[kind]; ok {
+		connected = true
+	}
+	if connected == on {
+		return // 与连接记录一致的重叠点击无事可做。
+	}
+	t.err = ""
+	if a.agentConnections == nil {
+		t.err = agentSyncConnStoreMissing
+		return
+	}
+	if pBusy(p) {
+		t.err = "有写入或检查正在进行，请稍候。"
+		return
+	}
+	if a.agentTarget == nil {
+		t.err = "Agent 同步端口未装配。"
+		return
+	}
+	var keyID string
+	var models []catalog.Model
+	if on {
+		sel, hint, valid := a.buildAgentSyncSelection(true)
+		if !valid {
+			t.err = hint
+			return
+		}
+		if len(sel.models) == 0 {
+			t.err = agentSyncNoModelsHint
+			return
+		}
+		if len(t.conflicts) > 0 && !p.overwrite[agent] {
+			t.err = agentSyncOverwriteHint
+			return
+		}
+		keyID = sel.keyID
+		models = slices.Clone(sel.models)
+	} else {
+		// 关闭只清理本应用托管项：不依赖密钥有效、目录就绪或明文可用。
+		// KeyID 取连接记录（写入时的身份），缺失时退回当前选中密钥，再缺省为空。
+		if a.profile.UserID == "" {
+			t.err = "当前用户无效，无法同步。"
+			return
+		}
+		if conn, ok := p.connections[kind]; ok && conn.KeyID != "" {
+			keyID = conn.KeyID
+		} else {
+			keyID = p.view.KeyID
+		}
+	}
+	req := ports.AgentSyncRequest{
+		Location: ports.AgentLocation{UserID: a.profile.UserID, Agent: kind},
+		KeyID:    keyID,
+		Models:   models,
+	}
+	allowOverwrite := on && len(t.conflicts) > 0 && p.overwrite[agent]
+	write := connWrite{agent: agent, on: on}
+	p.write = &write
+	p.connMut++
+	modelIDs := make([]string, 0, len(models))
+	for _, m := range models {
+		modelIDs = append(modelIDs, m.ModelKey)
+	}
+	connBase := ports.AgentConnection{Agent: kind, KeyID: keyID, ModelIDs: modelIDs, UpdatedAt: a.now()}
+	vault, target, conns := a.keyVault, a.agentTarget, a.agentConnections
 	a.runAgentSyncIO(agentsync.BusyApplying, func(ctx context.Context) (any, error) {
-		secret, err := readAgentSyncSecret(ctx, vault, keyID)
+		out := agentToggleOutcome{}
+		if on {
+			// 只有打开才需要明文；关闭的 Plan/Apply 不渲染 provider、不写 apiKey。
+			secret, err := readAgentSyncSecret(ctx, vault, keyID)
+			if err != nil {
+				return nil, err
+			}
+			req.APIKey = secret
+		}
+		preview, err := target.Plan(ctx, req)
 		if err != nil {
+			out.planErr = err
+			return out, nil
+		}
+		out.previewPath = preview.Path
+		if previewEmpty(preview) {
+			out.previewEmpty = true
+		} else {
+			if on && len(preview.Conflicts) > 0 && !allowOverwrite {
+				out.conflicts = append([]string(nil), preview.Conflicts...)
+				return out, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err // 会话已失效：不写配置，也不登记连接记录。
+			}
+			result, err := target.Apply(ctx, req, preview.Revision, allowOverwrite)
+			if err != nil {
+				out.applyErr = err
+				return out, nil
+			}
+			out.applied = true
+			out.path, out.backupPath = result.Path, result.BackupPath
+			out.added, out.updated, out.removed = result.Added, result.Updated, result.Removed
+		}
+		conn := connBase
+		conn.Path = out.path
+		if conn.Path == "" {
+			conn.Path = out.previewPath
+		}
+		conn.BackupPath = out.backupPath
+		if err := ctx.Err(); err != nil {
+			// 会话已失效：连接记录是机器级文件，不得携带死会话账号的密钥归属落盘；
+			// 行内结果经 opSeq/epoch 丢弃，目标配置保持已写入的原子状态。
 			return nil, err
 		}
-		out := make([]agentApplyOutcome, 0, len(items))
-		for _, item := range items {
-			req := item.req
-			req.APIKey = secret
-			result, err := target.Apply(ctx, req, item.revision, item.overwrite)
-			out = append(out, agentApplyOutcome{agent: item.agent, result: result, err: err})
+		if on {
+			out.errSave = conns.Save(ctx, conn)
+		} else {
+			out.errRemove = conns.Remove(ctx, kind)
 		}
 		return out, nil
 	}, func(value any, err error) {
-		p.applying = false
-		p.view.ConfirmOpen = false
-		if seq != p.applySeq {
+		if p.write == nil || p.write.agent != agent || p.write.on != on {
 			return
 		}
+		p.write = nil
 		if a.activeRoute == RouteAgentSync && p.data.Status() == StatusIdle {
 			a.loadAgentSyncData()
 		}
 		if err != nil {
-			if msg, isSecret := agentSyncSecretError(err); isSecret {
-				p.opErr = msg
+			if msg, isSecret := agentSyncSecretError(err); on && isSecret {
+				t.err = msg
 				a.cacheAgentSyncSecret(keyID, false)
 			} else {
-				p.opErr = "写入失败，未自动重试：" + ports.ErrorMessage(err)
+				t.err = "写入失败，未自动重试：" + ports.ErrorMessage(err)
 			}
 			a.invalidateAgentSyncTargets()
 			return
 		}
-		outcomes, _ := value.([]agentApplyOutcome)
-		anySuccess := false
-		for _, oc := range outcomes {
-			t := p.targets[oc.agent]
-			if t == nil {
-				continue
+		out, _ := value.(agentToggleOutcome)
+		switch {
+		case out.planErr != nil:
+			t.err = "写入失败，未自动重试：" + ports.ErrorMessage(out.planErr)
+		case len(out.conflicts) > 0:
+			t.conflicts = out.conflicts
+			t.err = agentSyncOverwriteHint
+		case out.applyErr != nil:
+			t.err = "写入失败，未自动重试：" + ports.ErrorMessage(out.applyErr)
+		case out.errSave != nil:
+			t.err = "配置已写入，但开关状态保存失败：" + ports.ErrorMessage(out.errSave)
+		case out.errRemove != nil:
+			t.err = "托管项已移除，但连接记录删除失败：" + ports.ErrorMessage(out.errRemove)
+		default:
+			t.err, t.conflicts = "", nil
+			t.result = &agentsync.WriteResult{
+				On: on, Applied: out.applied,
+				Path: firstNonEmpty(out.path, out.previewPath), BackupPath: out.backupPath,
+				Added: out.added, Updated: out.updated, Removed: out.removed,
 			}
-			kind, _ := agentKindForIndex(oc.agent)
-			switch {
-			case errors.Is(oc.err, ports.ErrAgentConfigChanged):
-				t.preview, t.result, t.err = nil, nil, "配置或选择已变化，请重新生成预览；本次未写入。"
-			case oc.err != nil:
-				t.result, t.err = nil, "写入失败，未自动重试："+ports.ErrorMessage(oc.err)
-			case oc.result.Path == "":
-				t.result, t.err = nil, "写入未返回有效结果，请检查预览后由你决定是否重试。"
-			default:
-				result := oc.result
-				t.result, t.preview, t.err, t.skipped = &result, nil, "", ""
-				delete(p.view.Overwrite, oc.agent)
-				p.history = append([]agentsync.Record{{
-					At: a.now(), KeyID: keyID, Agent: string(kind), Path: result.Path,
-					BackupPath: result.BackupPath, Added: result.Added, Updated: result.Updated, Removed: result.Removed,
-				}}, p.history...)
-				if len(p.history) > agentSyncHistoryLimit {
-					p.history = p.history[:agentSyncHistoryLimit]
+			delete(p.overwrite, agent)
+			p.connMut++
+			if on {
+				conn := ports.AgentConnection{
+					Agent: kind, KeyID: keyID, ModelIDs: append([]string(nil), modelIDs...),
+					Path: firstNonEmpty(out.path, out.previewPath), BackupPath: out.backupPath, UpdatedAt: connBase.UpdatedAt,
 				}
-				anySuccess = true
+				if p.connections == nil {
+					p.connections = make(map[ports.AgentKind]ports.AgentConnection)
+				}
+				p.connections[kind] = conn
+				p.connLoaded = true
+				a.cacheAgentSyncSecret(keyID, true)
+			} else {
+				delete(p.connections, kind)
 			}
-		}
-		if anySuccess {
-			a.cacheAgentSyncSecret(keyID, true)
-		}
-		partial := false
-		for _, agent := range p.view.Agents {
-			if t := p.targets[agent]; t != nil && (t.err != "" || t.skipped != "") {
-				partial = true
-				break
-			}
-		}
-		if partial {
-			p.notice = "部分 Agent 未写入，详见各 Agent 结果。"
-		} else {
-			p.notice = "同步完成。"
 		}
 		a.invalidateAgentSyncTargets()
 	})
 }
 
-var (
-	errAgentSyncSecretMissing    = errors.New(agentSyncMissingSecretHint)
-	errAgentSyncSecretUnreadable = errors.New(agentSyncUnreadableSecretHint)
-)
-
-func ensureAgentSyncSecretMaps(p *agentSyncPageState) {
-	if p.secretAvail == nil {
-		p.secretAvail = make(map[string]bool)
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
 	}
-	if p.secretInFlight == nil {
-		p.secretInFlight = make(map[string]bool)
-	}
-	if p.secretProbeSeq == nil {
-		p.secretProbeSeq = make(map[string]uint64)
-	}
+	return ""
 }
 
-// probeAgentSyncSecret 只在主线程发起与去重；vault.Get 在 a.async 中执行，
-// 仅把布尔可用性经 publishIf 投递回主线程写入缓存，不携带明文回主线程。
-func (a *App) probeAgentSyncSecret(keyID string, force bool) {
+// previewEmpty 表示没有可提交的差异；空预览在打开时视为已接入，在关闭时
+// 视为目标已无托管项，均不产生写入。
+func previewEmpty(p ports.AgentPreview) bool {
+	return p.Revision == "" ||
+		(len(p.Added)+len(p.Updated)+len(p.Removed)+len(p.Conflicts) == 0 && !p.AvailableModelsChanged)
+}
+
+// setAgentSyncOverwrite 记录行内「允许覆盖未托管配置项」勾选；勾选本身不产生
+// 任何 IO，只作为下一次打开开关的显式覆盖许可。
+func (a *App) setAgentSyncOverwrite(agent int, allowed bool) {
 	p := &a.agentSyncPage
-	if keyID == "" || a.phase != PhaseAuthenticated || a.activeRoute != RouteAgentSync {
+	if pBusy(p) {
 		return
 	}
-	ensureAgentSyncSecretMaps(p)
-	if !force {
-		if p.secretInFlight[keyID] {
-			return
-		}
-		if _, known := p.secretAvail[keyID]; known {
-			return
-		}
-	}
-	vault := a.keyVault
-	if vault == nil {
-		p.secretProbeNext++
-		p.secretProbeSeq[keyID] = p.secretProbeNext
-		delete(p.secretInFlight, keyID)
-		p.secretAvail[keyID] = false
+	if _, ok := agentKindForIndex(agent); !ok {
 		return
 	}
-	if a.dispatch == nil {
-		return
+	if p.overwrite == nil {
+		p.overwrite = make(map[int]bool)
 	}
-	p.secretProbeNext++
-	seq := p.secretProbeNext
-	p.secretProbeSeq[keyID] = seq
-	p.secretInFlight[keyID] = true
-	epoch := a.currentEpoch()
-	a.async(func() {
-		ctx, cancel := a.boundedContext(context.Background())
-		secret, err := vault.Get(ctx, keyID)
-		cancel()
-		ok := err == nil && secret != ""
-		a.publishIf(epoch, func() {
-			if p.secretProbeSeq[keyID] != seq {
-				return
-			}
-			delete(p.secretInFlight, keyID)
-			if a.phase != PhaseAuthenticated || a.activeRoute != RouteAgentSync {
-				return
-			}
-			p.secretAvail[keyID] = ok
-		})
-	})
+	p.overwrite[agent] = allowed
 }
 
-// cacheAgentSyncSecret 在主线程用动作路径的权威读取结果更新可用性缓存，
-// 并推进序号使更早的在途探测回调失效。
-func (a *App) cacheAgentSyncSecret(keyID string, ok bool) {
-	if keyID == "" {
-		return
-	}
-	p := &a.agentSyncPage
-	ensureAgentSyncSecretMaps(p)
-	p.secretProbeNext++
-	p.secretProbeSeq[keyID] = p.secretProbeNext
-	delete(p.secretInFlight, keyID)
-	p.secretAvail[keyID] = ok
-}
-
-// saveAgentSyncSecret 在主线程校验补录明文格式与前缀后，把明文交给后台闭包
-// 写入 KeyVault；明文只进入后台 work 闭包，不写入任何主线程状态字段。
-func (a *App) saveAgentSyncSecret(plaintext string) {
-	p := &a.agentSyncPage
-	if a.phase != PhaseAuthenticated || a.activeRoute != RouteAgentSync || pBusy(p) || a.keyVault == nil || p.data.Status() != StatusReady {
-		return
-	}
-	key, ok := apikey.SelectActive(p.data.Data().keys, p.view.KeyID, a.now())
-	if !ok {
-		return
-	}
-	secret := strings.TrimSpace(plaintext)
-	if secret == "" || strings.ContainsAny(secret, " \t\r\n") {
-		p.opErr = "请输入该密钥的完整明文。"
-		return
-	}
-	if prefix := strings.TrimRight(key.KeyPrefix, "*"); prefix != "" && (len(secret) <= len(prefix) || !strings.HasPrefix(secret, prefix)) {
-		p.opErr = "明文与该密钥前缀 " + key.KeyPrefix + " 不符，请核对后重试。"
-		return
-	}
-	a.invalidateAgentSyncSelection()
-	p.saving = true
-	keyID, vault := key.KeyID, a.keyVault
-	a.runAgentSyncIO(agentsync.BusySavingSecret, func(ctx context.Context) (any, error) {
-		return nil, vault.Put(ctx, keyID, secret)
-	}, func(_ any, err error) {
-		p.saving = false
-		if err != nil {
-			a.cacheAgentSyncSecret(keyID, false)
-			if a.activeRoute == RouteAgentSync {
-				p.opErr = "明文保存失败：" + ports.ErrorMessage(err)
-			}
-		} else {
-			a.cacheAgentSyncSecret(keyID, true)
-			if a.activeRoute == RouteAgentSync {
-				p.notice = "明文已保存到本机保险库。"
-			}
-		}
-		// 离页期间回页会因 saving 跳过目标 Inspect，这里补发。
-		if a.activeRoute == RouteAgentSync && a.needsAgentSyncInspect() {
-			a.inspectAgentTargets()
-		}
-	})
-}
-
-// readAgentSyncSecret 只在后台动作任务里调用：读取一次明文供同批多个目标请求副本注入。
-func readAgentSyncSecret(ctx context.Context, vault ports.KeyVault, keyID string) (string, error) {
-	if vault == nil {
-		return "", errAgentSyncSecretMissing
-	}
-	secret, err := vault.Get(ctx, keyID)
-	if ctx != nil && ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if err != nil {
-		if errors.Is(err, ports.ErrNoKeySecret) {
-			return "", errAgentSyncSecretMissing
-		}
-		return "", errAgentSyncSecretUnreadable
-	}
-	if secret == "" {
-		return "", errAgentSyncSecretMissing
-	}
-	return secret, nil
-}
-
-// injectAgentSyncSecret 只在后台动作任务里调用：返回带明文的请求副本，
-// 调用方保存的 t.request 始终保持 APIKey 为空。
-func injectAgentSyncSecret(ctx context.Context, vault ports.KeyVault, req ports.AgentSyncRequest) (ports.AgentSyncRequest, error) {
-	secret, err := readAgentSyncSecret(ctx, vault, req.KeyID)
-	if err != nil {
-		return req, err
-	}
-	req.APIKey = secret
-	return req, nil
-}
-
-func agentSyncSecretError(err error) (string, bool) {
-	if errors.Is(err, errAgentSyncSecretMissing) || errors.Is(err, errAgentSyncSecretUnreadable) {
-		return err.Error(), true
-	}
-	return "", false
-}
+// 连接记录在进入页面/显式刷新时随 Inspect 的同一后台 IO 读取（见
+// inspectAgentTargets）；写入完成后的内存记录由写入路径推进，connMut 代次
+// 保证过期读取不会覆盖较新的状态。

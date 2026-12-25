@@ -45,6 +45,28 @@ func TrialState(in EntitlementInput, now time.Time) TrialPhase {
 	return TrialExpired
 }
 
+// HasActivePaidSubscription 判定 entitlement 是否代表一条「当前生效的付费订阅」。
+//
+// 网关对已到期的付费档仍回传原 planCode（过期身份保留，features 清空），而
+// subscription 段只随生效订阅下发；「已有订阅」必须同时满足付费档位且 expireAt
+// 在未来。否则到期用户会被当作订阅中：同档不可付、更高档走升级单被网关以
+// 「无有效订阅」拒绝，无法重新订阅。expireAt 契约为 RFC3339（网关
+// Entitlement.ExpireAt）；缺失或不可解析按无订阅处理——放行到新购路径，是否
+// 真有生效订阅由网关下单资格校验兜底。
+func HasActivePaidSubscription(ent *Entitlement, now time.Time) bool {
+	if ent == nil || ent.PlanCode == "" || ent.PlanCode == PlanCodeFree {
+		return false
+	}
+	if ent.ExpireAt == "" {
+		return false
+	}
+	expiresAt, err := time.Parse(time.RFC3339, ent.ExpireAt)
+	if err != nil {
+		return false
+	}
+	return expiresAt.After(now)
+}
+
 // TrialDaysLeft 体验剩余天数（向上取整，最小 1；到期当天仍为 1）。
 // 仅 TrialActive 有意义，其余状态返回 0。
 func TrialDaysLeft(in EntitlementInput, now time.Time) int {

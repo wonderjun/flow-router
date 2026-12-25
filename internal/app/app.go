@@ -33,6 +33,7 @@ import (
 	"flow-router/internal/views/auth"
 	"flow-router/internal/views/billing"
 	"flow-router/internal/views/kit"
+	"flow-router/internal/views/models"
 	"flow-router/internal/views/overview"
 	"flow-router/internal/views/settings"
 	"flow-router/internal/views/shell"
@@ -53,16 +54,17 @@ const (
 // App 是窗口展示的应用状态的唯一所有者：会话、用户数据、页面路由与各页
 // 加载状态都挂在它上面，根视图从它构建每一帧。
 type App struct {
-	version     string
-	apiBase     string
-	gateway     ports.Gateway
-	tokens      ports.TokenStore
-	keyVault    ports.KeyVault
-	system      ports.System
-	agentTarget ports.AgentTarget
-	updater     ports.Updater
-	now         func() time.Time
-	demo        bool
+	version          string
+	apiBase          string
+	gateway          ports.Gateway
+	tokens           ports.TokenStore
+	keyVault         ports.KeyVault
+	system           ports.System
+	agentTarget      ports.AgentTarget
+	agentConnections ports.AgentConnections
+	updater          ports.Updater
+	now              func() time.Time
+	demo             bool
 
 	// dispatch 主线程投递端口（Bind 注入 win.Update）；nil 时发布被丢弃。
 	dispatch ports.Dispatcher
@@ -98,6 +100,7 @@ type App struct {
 	// B3/B4 页面状态：异步数据与有状态控件均由 App 持有并登记重置。
 	overviewPage     overviewPageState
 	billingPage      billingPageState
+	modelsPage       modelsPageState
 	apiKeyPage       apiKeyPageState
 	profilePage      profilePageState
 	subscriptionPage subscriptionPageState
@@ -122,6 +125,11 @@ type App struct {
 
 	// async 后台执行钩子：生产为 go fn()；测试可换成同步执行。
 	async func(fn func())
+	// paymentPollDelay 支付轮询间隔（生产 3s；测试可缩短，仅装配期赋值）。
+	paymentPollDelay time.Duration
+	// subscriptionRetryDelay 订阅页只读目录遇到不可用错误时的自动重试间隔
+	// （生产 1s；测试置 0 避免拖慢）。
+	subscriptionRetryDelay time.Duration
 }
 
 // Deps 装配点注入的出站依赖（main.go 构造 adapter 实现后传入）。
@@ -140,6 +148,9 @@ type Deps struct {
 	System ports.System
 	// AgentTarget 本地 Agent 全局配置同步端口；main 注入全局目标或 demo agent-home 目标。
 	AgentTarget ports.AgentTarget
+	// AgentConnections 开关状态持久化端口（live 为 ~/.flow-router/agent-sync.json，
+	// demo 为隔离 agent-home 内同名文件）；nil 时 Agent 同步页开关全部禁用。
+	AgentConnections ports.AgentConnections
 	// Updater 更新能力；nil 时关于页显示「当前构建不支持自动更新」并禁用操作。
 	Updater ports.Updater
 	// Now 时钟注入（测试用）；nil 取 time.Now。
@@ -155,22 +166,26 @@ func New(deps Deps) *App {
 		now = time.Now
 	}
 	a := &App{
-		version:     deps.Version,
-		apiBase:     deps.APIBase,
-		gateway:     deps.Gateway,
-		tokens:      deps.Tokens,
-		keyVault:    deps.KeyVault,
-		system:      deps.System,
-		agentTarget: deps.AgentTarget,
-		updater:     deps.Updater,
-		now:         now,
-		demo:        deps.Demo,
-		phase:       PhaseRestoring,
-		router:      ui.NewRouter(RouteOverview),
-		async:       func(fn func()) { go fn() },
+		version:                deps.Version,
+		apiBase:                deps.APIBase,
+		gateway:                deps.Gateway,
+		tokens:                 deps.Tokens,
+		keyVault:               deps.KeyVault,
+		system:                 deps.System,
+		agentTarget:            deps.AgentTarget,
+		agentConnections:       deps.AgentConnections,
+		updater:                deps.Updater,
+		now:                    now,
+		demo:                   deps.Demo,
+		phase:                  PhaseRestoring,
+		router:                 ui.NewRouter(RouteOverview),
+		async:                  func(fn func()) { go fn() },
+		paymentPollDelay:       paymentPollInterval,
+		subscriptionRetryDelay: time.Second,
 	}
 	a.track(&a.overviewPage)
 	a.track(&a.billingPage)
+	a.track(&a.modelsPage)
 	a.track(&a.apiKeyPage)
 	a.track(&a.profilePage)
 	a.track(&a.subscriptionPage)
@@ -210,7 +225,7 @@ func (a *App) Start() {
 		if err != nil || tokens.Token == "" || tokens.RefreshToken == "" {
 			a.publishIf(epoch, func() {
 				a.phase = PhaseAnonymous
-				a.auth.Notice = restoreNotice
+				a.auth.Toast.Show(restoreNotice)
 			})
 			return
 		}
@@ -242,7 +257,7 @@ func (a *App) Start() {
 		if a.sessionCurrent(epoch) {
 			a.publishIf(epoch, func() {
 				a.phase = PhaseAnonymous
-				a.auth.Notice = restoreNotice
+				a.auth.Toast.Show(restoreNotice)
 			})
 		}
 	})
@@ -264,6 +279,8 @@ func (a *App) View(c *ui.Context) {
 	default:
 		a.buildShell(c)
 	}
+	// Toast 视口放在顶部居中（主题默认在底部）；每帧构建一次即可。
+	kit.ToastViewport(c)
 }
 
 // buildShell 已登录外壳：侧边栏 + 路由出口 + 退出确认弹窗。
@@ -303,7 +320,10 @@ func (a *App) buildOutlet(c *ui.Context) {
 			overview.Build(c, a.overviewModel(), &a.overviewPage.view, a.overviewActions(), a.now(), a.now().Location())
 		case r.Match(RouteBilling):
 			r.Title("消耗账单")
-			billing.Build(c, a.billingModel(), &a.billingPage.view, a.billingActions(), a.billingPage.view.Start.Location())
+			billing.Build(c, a.billingModel(), &a.billingPage.view, a.billingActions(), a.now(), a.billingPage.view.Start.Location())
+		case r.Match(RouteModels):
+			r.Title("模型")
+			models.Build(c, a.modelsModel(), &a.modelsPage.view, a.modelsActions())
 		case r.Match(RouteAPIKeys):
 			r.Title("API Key 管理")
 			apikeys.Build(c, a.apiKeyModel(), &a.apiKeyPage.view, a.apiKeyPage.plaintext, a.apiKeyActions(), a.now(), a.now().Location())
@@ -327,8 +347,9 @@ func (a *App) buildOutlet(c *ui.Context) {
 	})
 }
 
-// enterRoute 是路由生命周期入口：每个路径只初始化/首载一次，错误保留到
-// 用户重试；重新进入已Ready/Error 的页面不会重复请求。
+// enterRoute 是路由生命周期入口：每次进入路径都刷新该页数据（加载中不重复
+// 发起；Loaded 在刷新期间保留上次成功数据继续展示），切换菜单即可拿到最新
+// 余额/目录/用量，无需手动点刷新。错误态同样在重新进入时自动重试。
 func (a *App) enterRoute(path string) {
 	if a.phase != PhaseAuthenticated || a.activeRoute == path {
 		return
@@ -342,14 +363,17 @@ func (a *App) enterRoute(path string) {
 	if a.activeRoute == RouteAgentSync {
 		a.leaveAgentSync()
 	}
+	if a.activeRoute == RouteSubscription {
+		a.closePayment()
+	}
 	a.activeRoute = path
 	switch path {
 	case RouteOverview:
-		if a.overviewPage.data.Status() == StatusIdle {
-			a.loadOverview()
-		}
+		a.loadOverview()
 	case RouteBilling:
 		a.enterBilling()
+	case RouteModels:
+		a.enterModels()
 	case RouteAPIKeys:
 		a.enterAPIKeys()
 	case RouteSubscription:
