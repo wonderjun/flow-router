@@ -137,3 +137,19 @@ func (h *harness) startAuthenticated() {
 		h.t.Fatalf("want authenticated, got %v", h.a.phase)
 	}
 }
+
+// clickScrolled 点击可能位于弹窗滚动区视口之外的控件：直接点击失败时在窗口
+// 中心（弹窗所在）向下滚动后重试。Linux 的 Noto CJK 字形比 macOS 的 PingFang
+// 宽，同一弹窗内容更高，底部按钮会落到滚动视口之外（布局尺寸为 0，无法点击）；
+// 产品侧弹窗本就可滚动，这里只是让测试与字体度量解耦。
+func clickScrolled(t testing.TB, tt *ui.Tester, label string) {
+	t.Helper()
+	for i := 0; i < 8; i++ {
+		if err := tt.Click(label); err == nil {
+			return
+		}
+		tt.Scroll(600, 400, 0, 240)
+		tt.Frame()
+	}
+	t.Fatalf("cannot click %q after scrolling: %q", label, tt.Texts())
+}

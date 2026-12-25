@@ -72,9 +72,7 @@ func TestB4CreatePendingDialogSurvivesDismissalAndShowsSecretOnce(t *testing.T) 
 	}
 	h.tt.Frame()
 	b4TypeInto(t, h.tt, "名称", "pending-create")
-	if err := h.tt.Click("优选线路"); err != nil {
-		t.Fatal(err)
-	}
+	clickScrolled(t, h.tt, "优选线路")
 	h.tt.Frame()
 	if err := h.tt.Click("创建"); err != nil {
 		t.Fatal(err)

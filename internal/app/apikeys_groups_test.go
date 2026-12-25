@@ -197,12 +197,8 @@ func TestB4CatalogFailureKeepsTouchedClearUntilRetry(t *testing.T) {
 	}
 	h.a.openEditAPIKey("key-1")
 	h.tt.Frame()
-	if err := h.tt.Click("清空授权"); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.tt.Click("刷新目录"); err != nil {
-		t.Fatal(err)
-	}
+	clickScrolled(t, h.tt, "清空授权")
+	clickScrolled(t, h.tt, "刷新目录")
 	h.runAll()
 	h.a.submitEditAPIKey()
 	if updates != 0 || len(h.a.apiKeyPage.view.Edit.Draft.GroupIDs) != 0 || h.a.apiKeyPage.view.Edit.Draft.GroupsReady {
@@ -265,9 +261,7 @@ func TestB4ReadyEmptyCatalogAllowsEditClearButNotCreate(t *testing.T) {
 		t.Fatal("ready empty catalog must enable explicit edit clearing")
 	}
 	h.tt.Frame()
-	if err := h.tt.Click("清空授权"); err != nil {
-		t.Fatal(err)
-	}
+	clickScrolled(t, h.tt, "清空授权")
 	if err := h.tt.Click("保存"); err != nil {
 		t.Fatal(err)
 	}
